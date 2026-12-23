@@ -1,0 +1,7 @@
+/work/
+/out/
+.DS_Store
+__pycache__/
+*.o
+*.a
+*.dylib

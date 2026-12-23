@@ -1,0 +1,4 @@
+_ReXBuildIdentity
+_ReXCreateInterface
+_ReXEnumerateInterfaces
+_RexMetal*
