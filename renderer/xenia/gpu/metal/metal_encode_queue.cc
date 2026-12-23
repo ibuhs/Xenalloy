@@ -240,7 +240,7 @@ void MetalEncodeQueue::Execute(MTL::RenderCommandEncoder* e, const Packet& p) {
       break;
     case Op::kUseResource:
       e->useResource(static_cast<MTL::Resource*>(p.o.object),
-                     MTL::ResourceUsage(p.o.a));
+                     MTL::ResourceUsage(p.o.a), MTL::RenderStages(p.o.b));
       break;
     case Op::kWaitForFence:
       e->waitForFence(static_cast<MTL::Fence*>(p.o.object),

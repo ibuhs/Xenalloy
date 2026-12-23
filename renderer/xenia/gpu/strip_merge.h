@@ -10,6 +10,7 @@
 #ifndef XENIA_GPU_STRIP_MERGE_H_
 #define XENIA_GPU_STRIP_MERGE_H_
 
+#include <array>
 #include <bitset>
 #include <cstdint>
 #include <string>
@@ -329,6 +330,22 @@ class StripMerge {
     kRecovered,
   };
 
+  // PA_SC_WINDOW_SCISSOR_TL and BR.
+  struct Window {
+    uint32_t tl = 0;
+    uint32_t br = 0;
+    bool operator==(const Window& other) const {
+      return tl == other.tl && br == other.br;
+    }
+  };
+  // The window scissor a later strip's own packets set, read by the first
+  // strip going past them.
+  struct WindowAhead {
+    uint32_t tl = 0;
+    uint32_t br = 0;
+    bool tl_valid = false;
+    bool br_valid = false;
+  };
   struct Record {
     uint64_t mask;
     uint64_t hash;
@@ -388,6 +405,8 @@ class StripMerge {
     // DeriveLayout to check that a draw addresses the frame exactly when the
     // strips' windows differ at it.
     std::vector<uint32_t> draw_window_br;
+    // Per draw of the first strip: FindFrameWindow, or an empty one.
+    std::vector<Window> draw_frame_windows;
     std::vector<uint8_t> draw_window;
     // Per draw: which of own_snapshot_starts holds the strip-own values the
     // draw sees (the registers still holding the strip's own latest value).
@@ -478,6 +497,25 @@ class StripMerge {
   // HashDrawState of a resolve: the registers it reads.
   uint64_t HashResolveState() const;
   void RestoreWindowScissor();
+  // Draws can have a scissor rectangle of their own (Unreal Engine 3's lights,
+  // 41560816), which D3D sets clipped to each strip's rows, empty in the
+  // strips it doesn't reach. The first strip goes past the later strips' own
+  // packets without running them: what they set is noted, so that the merged
+  // first strip can draw with the whole rectangle.
+  void NoteWindowAhead(uint32_t opcode, uint64_t bin_mask,
+                       const RingBuffer::ReadRange& payload);
+  // Something every strip runs set the registers.
+  void DropWindowsAhead(uint32_t base, uint32_t count);
+  // The rectangle whose rows in every strip are the strips' windows. False if
+  // there is none.
+  static bool JoinWindows(const uint32_t* tl, const uint32_t* br,
+                          uint32_t count, uint32_t band_rows,
+                          uint32_t frame_rows, Window& window_out);
+  // First strip: the rectangle of the current draw, if the strips' windows
+  // (as far as known, differs_out) differ and are its rows.
+  // unknown_out: the first strip has its own, a later strip's isn't known.
+  bool FindFrameWindow(Window& window_out, bool& differs_out,
+                       bool& unknown_out) const;
 
   RegisterFile& register_file_;
   uint32_t edram_tile_count_ = xenos::kEdramTileCount;
@@ -517,6 +555,13 @@ class StripMerge {
   // the last drew on the strip surface.
   std::vector<uint32_t> banded_bases_;
   bool window_br_extended_ = false;
+  // What the registers were extended to, and what they were.
+  Window extended_window_, restore_window_;
+  // The current draw of the first strip has a frame rectangle.
+  bool draw_frame_window_ = false;
+  std::array<WindowAhead, kMaxStrips> windows_ahead_;
+  // The last learning session knew every draw's window ahead, and right.
+  bool windows_seen_ahead_ = false;
   // An unmerged session that leaves the carry the next (merged) one starts
   // its later bands with, if it is verified: seeding_ while every strip so
   // far has been copied.
@@ -539,6 +584,7 @@ class StripMerge {
   struct SessionSlot {
     Layout candidate;
     uint32_t verified_sessions = 0;
+    bool windows_seen_ahead = false;
     uint32_t merged_since_learning = 0;
     uint64_t previous_strip_bits_union = 0;
     // Learning sessions in a row that failed or found another layout than

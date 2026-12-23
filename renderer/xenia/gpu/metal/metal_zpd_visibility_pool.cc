@@ -13,6 +13,9 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/cvar.h"
+
+DECLARE_bool(metal_untracked_queries);
 
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
@@ -54,8 +57,16 @@ bool MetalZPDVisibilityPool::EnsureInitialized(MTL::Device* device,
 
   size_t buffer_size =
       static_cast<size_t>(requested_capacity) * sizeof(uint64_t);
-  visibility_buffer_ =
-      device->newBuffer(buffer_size, MTL::ResourceStorageModeShared);
+  // Metal tracks the buffer as one resource, so every render pass counting
+  // samples would wait for all of the pass before it. With the accumulating
+  // result type a pass touches only the slots of its own segments, a slot
+  // belongs to one segment, and it is reused and read only once the submission
+  // it was written in has completed, so there is nothing to order.
+  visibility_buffer_ = device->newBuffer(
+      buffer_size, supports_accumulation && ::cvars::metal_untracked_queries
+                       ? MTL::ResourceStorageModeShared |
+                             MTL::ResourceHazardTrackingModeUntracked
+                       : MTL::ResourceStorageModeShared);
   if (!visibility_buffer_) {
     XELOGW(
         "MetalZPDVisibilityPool: Failed to allocate the ZPD visibility buffer "

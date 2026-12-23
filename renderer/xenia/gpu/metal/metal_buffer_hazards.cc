@@ -13,20 +13,19 @@
 #include <algorithm>
 
 #include "xenia/base/assert.h"
+#include "xenia/base/cvar.h"
+
+DECLARE_bool(metal_stage_dependencies);
 
 namespace xe {
 namespace gpu {
 namespace metal {
 
 namespace {
-// Every stage that may access the buffer, including the object and mesh
-// stages of the emulated tessellation, and the tile stage of resolves
-// dispatched inside the guest's render pass.
 // TODO(xenios-jp): object, mesh and tile stages are named on every encoder; not
 // checked with the validation layer on a device without mesh shaders.
 constexpr MTL::RenderStages kRenderStages =
-    MTL::RenderStageVertex | MTL::RenderStageFragment | MTL::RenderStageObject |
-    MTL::RenderStageMesh | MTL::RenderStageTile;
+    MetalBufferHazards::Encoder::kAllStages;
 }  // namespace
 
 void MetalBufferHazards::Encoder::BeginCommon(
@@ -95,16 +94,24 @@ void MetalBufferHazards::Encoder::Insert(std::vector<Range>& ranges,
   ranges.erase(first + 1, last);
 }
 
-void MetalBufferHazards::Encoder::Wait(MTL::Fence* fence) {
-  if (std::find(waited_fences_.begin(), waited_fences_.end(), fence) !=
-      waited_fences_.end()) {
-    return;
+void MetalBufferHazards::Encoder::Wait(MTL::Fence* fence,
+                                       MTL::RenderStages stages) {
+  auto waited = std::find_if(
+      waited_fences_.begin(), waited_fences_.end(),
+      [fence](const WaitedFence& other) { return other.fence == fence; });
+  if (waited != waited_fences_.end()) {
+    if ((waited->stages & stages) == stages) {
+      return;
+    }
+    stages = MTL::RenderStages(stages & ~waited->stages);
+    waited->stages = MTL::RenderStages(waited->stages | stages);
+  } else {
+    waited_fences_.push_back({fence, stages});
   }
-  waited_fences_.push_back(fence);
   if (render_proxy_) {
-    render_proxy_->waitForFence(fence, kRenderStages);
+    render_proxy_->waitForFence(fence, stages);
   } else if (render_) {
-    render_->waitForFence(fence, kRenderStages);
+    render_->waitForFence(fence, stages);
   } else if (compute_) {
     compute_->waitForFence(fence);
   } else {
@@ -144,8 +151,12 @@ bool MetalBufferHazards::Encoder::HasReadAccess(uint32_t start,
 }
 
 bool MetalBufferHazards::Encoder::Access(uint32_t start, uint32_t length,
-                                         bool write, bool coarse_read) {
+                                         bool write, bool coarse_read,
+                                         MTL::RenderStages stages) {
   assert_not_null(hazards_);
+  if (!::cvars::metal_stage_dependencies || write) {
+    stages = kAllStages;
+  }
   MetalBufferHazards& hazards = *hazards_;
   if (!write) {
     hazards.resolve_writes_.Read(start, length);
@@ -172,14 +183,14 @@ bool MetalBufferHazards::Encoder::Access(uint32_t start, uint32_t length,
       if (check_writes) {
         for (const Record& record : group.writes) {
           if (record.start < end && start < record.end) {
-            Wait(record.fence);
+            Wait(record.fence, stages);
           }
         }
       }
       if (check_reads) {
         for (const Record& record : group.reads) {
           if (record.start < end && start < record.end) {
-            Wait(record.fence);
+            Wait(record.fence, stages);
           }
         }
       }
@@ -212,8 +223,10 @@ void MetalBufferHazards::Encoder::End() {
     std::vector<MTL::Fence*> skipped_fences;
     while (true) {
       fence = hazards.AcquireFence();
-      if (std::find(waited_fences_.begin(), waited_fences_.end(), fence) ==
-          waited_fences_.end()) {
+      if (std::none_of(waited_fences_.begin(), waited_fences_.end(),
+                       [fence](const WaitedFence& waited) {
+                         return waited.fence == fence;
+                       })) {
         break;
       }
       skipped_fences.push_back(fence);

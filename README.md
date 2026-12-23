@@ -2,7 +2,7 @@
 
 An Xbox 360 graphics renderer for Apple's Metal, packaged as a driver for native iPhone and Mac ports made with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk).
 
-**Xenalloy is based on [XeniOS](https://github.com/xenios-jp/XeniOS), which is based on [Xenia](https://github.com/xenia-project/xenia).** Nearly all of the renderer is their work: Xenalloy takes the renderer of one XeniOS version, changes about 175 lines of it and adds the driver that lets a port use it without an emulator. It is a separate project; please do not report its problems to them.
+**Xenalloy is based on [XeniOS](https://github.com/xenios-jp/XeniOS), which is based on [Xenia](https://github.com/xenia-project/xenia).** Nearly all of the renderer is their work: Xenalloy takes the renderer of one XeniOS version, changes about 600 lines of it and adds the driver that lets a port use it without an emulator. It is a separate project; please do not report its problems to them.
 
 It uses Metal through metal-cpp. It is not a Metal 4 renderer.
 
@@ -12,6 +12,9 @@ The changes to the renderer are listed in [changes.patch](changes.patch), agains
 
 - **Less memory after building a large shader store.** Pipelines built before the game starts are saved to the archive in parts, released and loaded again from their file.
 - **Fewer waits for new shaders.** When a draw already has a pipeline it can use, the more exact one is built behind it.
+- **Tiled scenes drawn once.** Many games draw the screen in two or three strips and send the whole scene for each. XeniOS can draw such a scene once, but gave up on games whose lights have scissor rectangles of their own, such as Unreal Engine 3's. Xenalloy joins the pieces of those rectangles again. `strip_merge_scissors`, on by default.
+- **Less waiting between render passes.** What a pass reads is tied to the shader stage that reads it, so its vertex work can start before the pass before it has finished. `metal_stage_dependencies`, on by default.
+- **Occlusion queries no longer order the passes.** The buffer they count into needs no order between passes on recent GPUs. `metal_untracked_queries`, on by default.
 - **`edram_ranges_from_scissor`**, off by default, for games that draw the screen in tiles and lose the lower one.
 
 The driver in [driver/](driver) is new: it connects the renderer to ReXGlue, draws the app's overlays, pauses GPU work when an iPhone app leaves the foreground, reports GPU time and shader progress, and builds a game's recorded shaders before it starts. The headers in `driver/shim` stand in for the parts of the emulator the renderer expects.
@@ -25,7 +28,20 @@ X-Men Origins: Wolverine on an iPhone Duo, 2026-12-22, about six minutes over th
 | Xenalloy | hot throughout (level 2) | 29.8 FPS | 28.5 FPS | 204 ms, with new shaders being compiled |
 | The older XeniOS renderer my ports use | warm, then hot (level 1 to 2) | 28.9 FPS | 24.9 FPS | 68 ms |
 
-On a Mac the two took the same GPU time, 5.3 to 6.0 ms per frame. Xenalloy was steadier on the phone; it was not cooler. This is one game, in one session each.
+On a Mac version 0.1.0 and the older renderer took the same GPU time, 5.3 to 6.0 ms per frame. Xenalloy was steadier on the phone; it was not cooler. This is one game, in one session each.
+
+### Version 0.2.0 against 0.1.0
+
+Two recorded frames of the same game, replayed 80 times in each of four alternating runs per version on a Mac with Apple silicon, 2026-12-22. The median GPU time per frame fell from 6.8 to 5.6 ms (18%) and from 6.4 to 5.6 ms (14%). The pictures are identical, also for a third frame. In the game itself on the Mac, the GPU command thread took 18.1% of a core in place of 20.5% over the same 14 seconds. The phone figures in the table above are for 0.1.0.
+
+One session of each version on an iPhone Duo, 2026-12-22, ten minutes each, without the menus, films and time in the background (about eight minutes of play):
+
+| Version | Phone | Mean | Lowest | Longest frame | GPU busy, mean and highest |
+|---|---|---|---|---|---|
+| 0.2.0 | cool, then warm (level 0 to 1) | 30.0 FPS | 29.7 FPS | 127 ms, with new shaders being compiled | 51%, 71% |
+| 0.1.0 | warm, then hot (level 1 to 2) | 29.7 FPS | 26.8 FPS | 263 ms, with new shaders being compiled | 58%, 81% |
+
+The two sessions were played freely, so the scenes are not the same, and the 0.1.0 session began by building all shaders (15 seconds), which the other did not need. The phone figures show the direction; the replayed frames above are the like-for-like comparison.
 
 ## Build
 

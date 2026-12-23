@@ -95,8 +95,9 @@ class MetalRenderEncoderProxy {
                                    NS::UInteger offset, NS::UInteger stride) {
     Object(Op::kTessellationFactorBuffer, buffer, offset, stride);
   }
-  void useResource(const MTL::Resource* resource, MTL::ResourceUsage usage) {
-    Object(Op::kUseResource, resource, usage, 0);
+  void useResource(const MTL::Resource* resource, MTL::ResourceUsage usage,
+                   MTL::RenderStages stages) {
+    Object(Op::kUseResource, resource, usage, stages);
   }
   void waitForFence(const MTL::Fence* fence, MTL::RenderStages stages) {
     Object(Op::kWaitForFence, fence, stages, 0);

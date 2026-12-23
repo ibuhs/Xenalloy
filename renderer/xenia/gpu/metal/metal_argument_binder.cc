@@ -473,9 +473,12 @@ bool MetalArgumentBinder::Bind(MTL::RenderCommandEncoder* encoder,
   }
   command_processor_.UseRenderEncoderResource(shared_memory_buffer,
                                               shared_memory_usage);
-  for (MTL::Texture* texture : resident_textures_) {
-    command_processor_.UseRenderEncoderResource(texture,
-                                                MTL::ResourceUsageRead);
+  const uint32_t pixel_textures_start = stage_ranges[kStagePixel].texture_start;
+  for (size_t i = 0; i < resident_textures_.size(); ++i) {
+    command_processor_.UseRenderEncoderResource(
+        resident_textures_[i], MTL::ResourceUsageRead,
+        i < pixel_textures_start ? MTL::RenderStageVertex
+                                 : MTL::RenderStageFragment);
   }
   // With no encoder nothing was declared, and the next encoder starts a new
   // epoch.

@@ -72,8 +72,16 @@ class MetalBufferHazards {
     // A coarse read is an upper bound of what a command reads, given when its
     // owner orders the command within the encoder by a tighter range of its
     // own: other encoders wait for it as usual, HasReadAccess leaves it out.
+    // In a render encoder only the stages given wait: a range only the pixel
+    // shader reads doesn't hold up the vertex work.
     bool Access(uint32_t start, uint32_t length, bool write,
-                bool coarse_read = false);
+                bool coarse_read = false, MTL::RenderStages stages = kAllStages);
+    // Every stage that may access the buffer, including the object and mesh
+    // stages of the emulated tessellation, and the tile stage of resolves
+    // dispatched inside the guest's render pass.
+    static constexpr MTL::RenderStages kAllStages =
+        MTL::RenderStageVertex | MTL::RenderStageFragment |
+        MTL::RenderStageObject | MTL::RenderStageMesh | MTL::RenderStageTile;
     // Orders a fence publication after the preceding buffer accesses without
     // recording a fictitious whole-buffer access. Report its actual write with
     // Access afterwards so unrelated future ranges may proceed independently.
@@ -91,7 +99,7 @@ class MetalBufferHazards {
     };
     void BeginCommon(MetalBufferHazards& hazards,
                      MTL::CommandBuffer* command_buffer);
-    void Wait(MTL::Fence* fence);
+    void Wait(MTL::Fence* fence, MTL::RenderStages stages = kAllStages);
     void Deactivate();
     static bool Overlaps(const std::vector<Range>& ranges, uint32_t start,
                          uint32_t end);
@@ -109,7 +117,11 @@ class MetalBufferHazards {
     std::vector<Range> reads_;
     std::vector<Range> coarse_reads_;
     std::vector<Range> writes_;
-    std::vector<MTL::Fence*> waited_fences_;
+    struct WaitedFence {
+      MTL::Fence* fence;
+      MTL::RenderStages stages;
+    };
+    std::vector<WaitedFence> waited_fences_;
   };
 
   MetalBufferHazards(MTL::Device* device, uint32_t buffer_size,

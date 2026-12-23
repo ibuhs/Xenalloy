@@ -33,6 +33,10 @@ DEFINE_bool(strip_merge, true,
             "full-height pass sequence when every strip is verified to draw "
             "the same thing (Metal only, see xenia/gpu/strip_merge.h).",
             "GPU");
+DEFINE_bool(strip_merge_scissors, true,
+            "Merge strips whose draws have scissor rectangles of their own, "
+            "clipped to each strip (Unreal Engine 3's lights).",
+            "GPU");
 DEFINE_bool(strip_merge_log, false,
             "Log every predicated tiling session strip merge sees.", "GPU");
 
@@ -121,6 +125,9 @@ bool IsLinear(const int32_t* values, uint32_t count, int32_t& slope_out) {
 int32_t WindowOffsetX(uint32_t value) { return int32_t(value << 17) >> 17; }
 int32_t WindowOffsetY(uint32_t value) { return int32_t(value << 1) >> 17; }
 
+int32_t WindowX(uint32_t value) { return int32_t(value & 0x3FFF); }
+int32_t WindowY(uint32_t value) { return int32_t((value >> 16) & 0x3FFF); }
+
 // The first register of a SET_CONSTANT or LOAD_ALU_CONSTANT constant type.
 bool ConstantTypeBase(uint32_t type, uint32_t index, uint32_t& base_out) {
   switch (type) {
@@ -179,6 +186,7 @@ void StripMerge::Strip::Clear() {
   draw_own_states.clear();
   draw_kinds.clear();
   draw_window_br.clear();
+  draw_frame_windows.clear();
   draw_window.clear();
   draw_own_snapshots.clear();
   own_snapshot_starts.clear();
@@ -238,6 +246,8 @@ void StripMerge::BeginSession(uint64_t bin_select) {
   failure_reason_.clear();
   failure_strip_ = 0;
   window_br_extended_ = false;
+  draw_frame_window_ = false;
+  windows_ahead_.fill(WindowAhead());
   merge_planned_ = false;
   banded_bases_.clear();
   slot_ = frame_sessions_;
@@ -256,6 +266,7 @@ void StripMerge::BeginSession(uint64_t bin_select) {
   }
   candidate_ = slot.candidate;
   verified_sessions_ = slot.verified_sessions;
+  windows_seen_ahead_ = slot.windows_seen_ahead;
   merged_since_learning_ = slot.merged_since_learning;
   previous_strip_bits_union_ = slot.previous_strip_bits_union;
   draw_checks_ran_ = candidate_.IsValid();
@@ -492,6 +503,7 @@ void StripMerge::EndSession() {
     SessionSlot& slot = slots_[slot_];
     slot.candidate = candidate_;
     slot.verified_sessions = verified_sessions_;
+    slot.windows_seen_ahead = windows_seen_ahead_;
     slot.merged_since_learning = merged_since_learning_;
     slot.previous_strip_bits_union = previous_strip_bits_union_;
   }
@@ -580,7 +592,14 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
   // Per draw: whether the strips' window offset, and any of their window
   // registers, differ at it.
   std::vector<uint8_t> window_differs(draw_count, 0);
-  uint8_t differs = 0;
+  // Draws with a rectangle of their own, which every strip clips to its rows.
+  struct ClippedDraw {
+    size_t draw;
+    uint32_t tl[kMaxStrips], br[kMaxStrips];
+  };
+  std::vector<ClippedDraw> clipped_draws;
+  std::vector<uint8_t> clipped(draw_count, 0);
+  uint8_t differs = 0, differs_clipped = 0;
   constexpr uint8_t kOffsetDiffers = 1 << 0, kWindowDiffers = 1 << 1;
   for (size_t d = 0; d < draw_count; ++d) {
     bool same = true;
@@ -590,9 +609,19 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
     if (same) {
       // The previous draw saw the same.
       window_differs[d] = differs;
+      if (differs_clipped) {
+        if (first.draw_kinds[d]) {
+          Fail("the window scissor isn't the strip's rows");
+          return false;
+        }
+        clipped[d] = 1;
+        clipped_draws.push_back(clipped_draws.back());
+        clipped_draws.back().draw = d;
+      }
       continue;
     }
     differs = 0;
+    differs_clipped = 0;
     uint32_t first_begin = 0, first_end = 0;
     for (uint32_t k = 0; k < strip_count_; ++k) {
       const Strip& strip = strips_[k];
@@ -622,6 +651,50 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
         }
       }
     }
+    if (cvars::strip_merge_scissors && !first.draw_kinds[d]) {
+      ClippedDraw windows;
+      windows.draw = d;
+      uint32_t found = 0;
+      for (uint32_t i = 0; i < first_end - first_begin; ++i) {
+        uint32_t reg = first.own_snapshot_values[first_begin + i].reg;
+        if (reg != XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL &&
+            reg != XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR) {
+          continue;
+        }
+        ++found;
+        for (uint32_t k = 0; k < strip_count_; ++k) {
+          const Strip& strip = strips_[k];
+          (reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL ? windows.tl
+                                                     : windows.br)[k] =
+              strip
+                  .own_snapshot_values[strip.own_snapshot_starts[checked[k]] +
+                                       i]
+                  .value;
+        }
+      }
+      if (found == 2) {
+        // The strip's window itself is checked with the other registers, and
+        // gives the strips' and the frame's rows.
+        const uint32_t rows = uint32_t(WindowY(windows.br[0]));
+        const uint32_t bottom = uint32_t(WindowY(windows.br[strip_count_ - 1]));
+        bool window_differs_here = false, whole = !windows.tl[0];
+        for (uint32_t k = 0; k < strip_count_; ++k) {
+          window_differs_here |= windows.tl[k] != windows.tl[0] ||
+                                 windows.br[k] != windows.br[0];
+          whole &= windows.tl[k] == (k * rows) << 16 &&
+                   WindowX(windows.br[k]) == WindowX(windows.br[0]) &&
+                   (k + 1 == strip_count_ ||
+                    uint32_t(WindowY(windows.br[k])) == (k + 1) * rows);
+        }
+        whole &= (!window_br_first || window_br_first == windows.br[0]) &&
+                 (!frame_rows || frame_rows == bottom);
+        if (window_differs_here && !whole) {
+          differs_clipped = 1;
+          clipped[d] = 1;
+          clipped_draws.push_back(windows);
+        }
+      }
+    }
     for (uint32_t i = 0; i < first_end - first_begin; ++i) {
       for (uint32_t k = 0; k < strip_count_; ++k) {
         const Strip& strip = strips_[k];
@@ -642,6 +715,11 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
           }
         }
       }
+      if (differs_clipped && (reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL ||
+                              reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR)) {
+        // Checked together once the strips' rows are known.
+        continue;
+      }
       if (!CheckOwnValues(reg, values, first.draw_kinds[d], band_rows,
                           window_br_first, frame_rows)) {
         return false;
@@ -652,6 +730,42 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
   if (!band_rows || !window_br_first) {
     Fail("no strip window");
     return false;
+  }
+  // Every strip has to see its rows of one rectangle, and the merged first
+  // strip has to know the rectangle when it draws: from the later strips' own
+  // packets it goes past, which this checks against what they then see.
+  bool seen_ahead = first.draw_frame_windows.size() == draw_count;
+  for (const ClippedDraw& draw : clipped_draws) {
+    Window window;
+    if (!JoinWindows(draw.tl, draw.br, strip_count_, uint32_t(band_rows),
+                     frame_rows, window)) {
+      Fail("the window scissor isn't the strip's rows");
+      return false;
+    }
+    if (draw_checks_ran_ && !(first.draw_window[draw.draw] & kDrawWindowBanded)) {
+      Fail("a draw off the strip surface with a scissor clipped to the strip");
+      return false;
+    }
+    seen_ahead &= seen_ahead && first.draw_frame_windows[draw.draw] == window;
+  }
+  const Window whole_window = {0, (window_br_first & 0x3FFF) |
+                                      (frame_rows << 16)};
+  for (size_t d = 0; seen_ahead && d < draw_count; ++d) {
+    if (!clipped[d] && !first.draw_kinds[d]) {
+      const Window& ahead = first.draw_frame_windows[d];
+      seen_ahead = (window_differs[d] & kWindowDiffers)
+                       ? ahead == whole_window
+                       : ahead == Window();
+    }
+  }
+  if (draw_checks_ran_) {
+    if (!clipped_draws.empty() && !seen_ahead) {
+      Fail("a scissor of the later strips the first one doesn't know");
+      return false;
+    }
+    if (mode_ == Mode::kLearn) {
+      windows_seen_ahead_ = seen_ahead;
+    }
   }
   // Merging draws a draw on the strip surface once into the frame if its
   // window is the first strip's (IsFrameSpace), else into every band as the
@@ -669,7 +783,8 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
         !(window & kDrawWindowBanded)) {
       continue;
     }
-    bool frame_space = first.draw_window_br[d] == window_br_first;
+    bool frame_space =
+        clipped[d] || first.draw_window_br[d] == window_br_first;
     if (frame_space != bool(window_differs[d] & kWindowDiffers)) {
       if (cvars::strip_merge_log) {
         XELOGI(
@@ -1052,6 +1167,7 @@ bool StripMerge::DropFirstStripDraws(const std::vector<uint32_t>& draws) {
   };
   drop(first.draw_kinds);
   drop(first.draw_window_br);
+  drop(first.draw_frame_windows);
   drop(first.draw_window);
   drop(first.draw_own_snapshots);
   drop(first.draw_own_states);
@@ -1360,6 +1476,7 @@ void StripMerge::OnPacketType3(uint32_t header, uint32_t opcode,
   strip.records.push_back({predicated ? bin_mask : ~uint64_t(0),
                            HashPayload(payload, header), opcode, executed});
   if (!executed) {
+    NoteWindowAhead(opcode, bin_mask, payload);
     return;
   }
   // SET_CONSTANT, SET_CONSTANT2 and SET_SHADER_CONSTANTS from the packet,
@@ -1376,6 +1493,7 @@ void StripMerge::OnPacketType3(uint32_t header, uint32_t opcode,
   if (!predicated || !(bin_mask & strip.bits)) {
     // Shared, or executed for the first tile only.
     if (writes_registers) {
+      DropWindowsAhead(writes.base, writes.count);
       MarkOwnStale(writes.base, writes.count);
     }
     return;
@@ -1392,6 +1510,7 @@ void StripMerge::OnPacketType3(uint32_t header, uint32_t opcode,
                               : kStripBitsMask;
   if (bin_mask & ~(strip.bits | kFirstTileBit) & other_strips) {
     if (writes_registers) {
+      DropWindowsAhead(writes.base, writes.count);
       MarkOwnStale(writes.base, writes.count);
     }
     return;
@@ -1414,6 +1533,134 @@ void StripMerge::OnPacketType3(uint32_t header, uint32_t opcode,
       Fail("a strip-own packet other than a register write or a draw");
       break;
   }
+}
+
+void StripMerge::NoteWindowAhead(uint32_t opcode, uint64_t bin_mask,
+                                 const RingBuffer::ReadRange& payload) {
+  if (!cvars::strip_merge_scissors || strip_index_ || !candidate_.IsValid() ||
+      opcode == xenos::PM4_LOAD_ALU_CONSTANT) {
+    return;
+  }
+  uint64_t strip_bits = bin_mask & candidate_.strip_bits_union;
+  uint32_t strip = 0;
+  for (uint32_t k = 1; k < candidate_.strip_count; ++k) {
+    if (strip_bits && !(strip_bits & ~candidate_.strip_bits[k])) {
+      strip = k;
+    }
+  }
+  RegisterWrites writes;
+  if (!strip || !GetRegisterWrites(opcode, payload, writes)) {
+    return;
+  }
+  auto take = [&](uint32_t reg, uint32_t& value, bool& valid) {
+    if (reg >= writes.base && reg - writes.base < writes.count) {
+      value = writes.value(reg - writes.base);
+      valid = true;
+    }
+  };
+  WindowAhead& window = windows_ahead_[strip];
+  take(XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL, window.tl, window.tl_valid);
+  take(XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR, window.br, window.br_valid);
+}
+
+void StripMerge::DropWindowsAhead(uint32_t base, uint32_t count) {
+  if (strip_index_) {
+    return;
+  }
+  auto writes = [&](uint32_t reg) {
+    return reg >= base && reg - base < count;
+  };
+  if (writes(XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL)) {
+    for (WindowAhead& window : windows_ahead_) {
+      window.tl_valid = false;
+    }
+  }
+  if (writes(XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR)) {
+    for (WindowAhead& window : windows_ahead_) {
+      window.br_valid = false;
+    }
+  }
+}
+
+bool StripMerge::JoinWindows(const uint32_t* tl, const uint32_t* br,
+                             uint32_t count, uint32_t band_rows,
+                             uint32_t frame_rows, Window& window_out) {
+  auto empty = [&](uint32_t k) {
+    return WindowX(br[k]) <= WindowX(tl[k]) || WindowY(br[k]) <= WindowY(tl[k]);
+  };
+  uint32_t first = UINT32_MAX, last = 0;
+  for (uint32_t k = 0; k < count; ++k) {
+    if (tl[k] >> 31) {
+      // Not moved by the window offset.
+      return false;
+    }
+    if (!empty(k)) {
+      first = std::min(first, k);
+      last = k;
+    }
+  }
+  if (first == UINT32_MAX) {
+    return false;
+  }
+  const int32_t top = WindowY(tl[first]), bottom = WindowY(br[last]);
+  for (uint32_t k = 0; k < count; ++k) {
+    const int32_t strip_top = int32_t(k * band_rows);
+    const int32_t strip_bottom =
+        int32_t(k + 1 < count ? (k + 1) * band_rows : frame_rows);
+    const int32_t clipped_top = std::max(top, strip_top);
+    const int32_t clipped_bottom = std::min(bottom, strip_bottom);
+    if (clipped_bottom <= clipped_top) {
+      if (!empty(k)) {
+        return false;
+      }
+      continue;
+    }
+    if (empty(k) || WindowY(tl[k]) != clipped_top ||
+        WindowY(br[k]) != clipped_bottom ||
+        WindowX(tl[k]) != WindowX(tl[first]) ||
+        WindowX(br[k]) != WindowX(br[first])) {
+      return false;
+    }
+  }
+  window_out.tl = (tl[first] & 0x3FFF) | (uint32_t(top) << 16);
+  window_out.br = (br[first] & 0x3FFF) | (uint32_t(bottom) << 16);
+  return true;
+}
+
+bool StripMerge::FindFrameWindow(Window& window_out, bool& differs_out,
+                                 bool& unknown_out) const {
+  differs_out = false;
+  unknown_out = false;
+  uint32_t tl[kMaxStrips], br[kMaxStrips];
+  tl[0] = register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
+  br[0] = register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
+  // The first strip's own values, or shared ones the other strips have too.
+  uint32_t own = 0;
+  for (const OwnLatest& latest : strips_[0].own_shadow) {
+    if (latest.stale) {
+      continue;
+    }
+    own += (latest.reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL &&
+            latest.value == tl[0]) ||
+           (latest.reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR &&
+            latest.value == br[0]);
+  }
+  if (own != 2) {
+    return false;
+  }
+  for (uint32_t k = 1; k < candidate_.strip_count; ++k) {
+    const WindowAhead& window = windows_ahead_[k];
+    if (!window.tl_valid || !window.br_valid) {
+      unknown_out = true;
+      return false;
+    }
+    tl[k] = window.tl;
+    br[k] = window.br;
+    differs_out |= tl[k] != tl[0] || br[k] != br[0];
+  }
+  return differs_out &&
+         JoinWindows(tl, br, candidate_.strip_count, candidate_.band_rows,
+                     candidate_.frame_rows, window_out);
 }
 
 bool StripMerge::GetRegisterWrites(uint32_t opcode,
@@ -1597,6 +1844,7 @@ void StripMerge::OnPacketType01(uint32_t header,
     uint32_t count = ((header >> 16) & 0x3FFF) + 1;
     count = (header & (uint32_t(1) << 15)) ? 1 : count;
     MarkOwnStale(base, count);
+    DropWindowsAhead(base, count);
     NoteFloatWrites(base, count);
   }
   strips_[strip_index_].records.push_back(
@@ -1647,6 +1895,19 @@ bool StripMerge::BeforeDraw() {
   strip.draw_window_br.push_back(
       register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]);
   strip.draw_window.push_back(0);
+  Window frame_window;
+  bool windows_differ = false, windows_unknown = false;
+  draw_frame_window_ = false;
+  if (!strip_index_ && !kind && cvars::strip_merge_scissors &&
+      candidate_.IsValid() &&
+      (mode_ == Mode::kLearn || windows_seen_ahead_)) {
+    draw_frame_window_ =
+        FindFrameWindow(frame_window, windows_differ, windows_unknown);
+  }
+  strip.draw_frame_windows.push_back(
+      draw_frame_window_ ? frame_window
+      : windows_unknown  ? Window{UINT32_MAX, UINT32_MAX}
+                         : Window());
   if (mode_ == Mode::kMerged) {
     if (strip_index_) {
       // The merged first strip drew and resolved this strip's rows.
@@ -1663,10 +1924,32 @@ bool StripMerge::BeforeDraw() {
       return true;
     }
     // Extended for this draw only: the next packet restores it.
+    uint32_t& window_tl =
+        register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
     uint32_t& window_br =
         register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
+    if (windows_unknown) {
+      // The verified sessions knew it.
+      Fail("a scissor of the later strips the first one doesn't know");
+      return true;
+    }
+    if (windows_differ) {
+      if (!draw_frame_window_) {
+        Fail("the window scissor isn't the strip's rows");
+        return true;
+      }
+      // The draw's own rectangle, of which every strip has its rows.
+      restore_window_ = {window_tl, window_br};
+      extended_window_ = frame_window;
+      window_tl = frame_window.tl;
+      window_br = frame_window.br;
+      window_br_extended_ = true;
+      return true;
+    }
     if (window_br == layout_.window_br_first) {
+      restore_window_ = {window_tl, window_br};
       window_br = layout_.window_br_frame();
+      extended_window_ = {window_tl, window_br};
       window_br_extended_ = true;
     }
     return true;
@@ -1676,14 +1959,20 @@ bool StripMerge::BeforeDraw() {
 }
 
 void StripMerge::RestoreWindowScissor() {
+  draw_frame_window_ = false;
   if (!window_br_extended_) {
     return;
   }
   window_br_extended_ = false;
+  uint32_t& window_tl =
+      register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
   uint32_t& window_br =
       register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
-  if (window_br == layout_.window_br_frame()) {
-    window_br = layout_.window_br_first;
+  if (window_tl == extended_window_.tl) {
+    window_tl = restore_window_.tl;
+  }
+  if (window_br == extended_window_.br) {
+    window_br = restore_window_.br;
   }
 }
 
@@ -1966,6 +2255,9 @@ bool StripMerge::IsSurfaceBanded() const {
 }
 
 bool StripMerge::IsFrameSpace() const {
+  if (draw_frame_window_) {
+    return true;
+  }
   uint32_t window_br =
       register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
   return mode_ == Mode::kMerged ? window_br == layout_.window_br_frame()

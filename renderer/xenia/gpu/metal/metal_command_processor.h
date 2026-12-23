@@ -366,11 +366,20 @@ class MetalCommandProcessor : public CommandProcessor,
     msl_bound_pipeline_state_ = nullptr;
   }
   void ResetRenderEncoderResourceUsage();
+  // Without stages a resource counts as used by every stage of the pass, and
+  // the pass's vertex work waits for whatever wrote it last. Naming the only
+  // stage that reads it lets the vertex work run beside the pixel work of the
+  // pass before.
+  static constexpr MTL::RenderStages kAllRenderStages =
+      MTL::RenderStageVertex | MTL::RenderStageFragment |
+      MTL::RenderStageTile;
   void UseRenderEncoderResource(MTL::Resource* resource,
-                                MTL::ResourceUsage usage);
+                                MTL::ResourceUsage usage,
+                                MTL::RenderStages stages = kAllRenderStages);
   // Also remembers the texture, for RenderEncoderUsesAnyTexture.
   void UseRenderEncoderResource(MTL::Texture* texture,
-                                MTL::ResourceUsage usage);
+                                MTL::ResourceUsage usage,
+                                MTL::RenderStages stages = kAllRenderStages);
   // Whether the open pass used a view of the same texture as any of these.
   bool RenderEncoderUsesAnyTexture(
       std::span<MTL::Texture* const> textures) const;

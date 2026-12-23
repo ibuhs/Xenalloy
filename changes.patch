@@ -1,5 +1,336 @@
+diff --git a/src/xenia/gpu/metal/metal_argument_binder.cc b/src/xenia/gpu/metal/metal_argument_binder.cc
+index 0dd43c2..1086f96 100644
+--- a/src/xenia/gpu/metal/metal_argument_binder.cc
++++ b/src/xenia/gpu/metal/metal_argument_binder.cc
+@@ -473,9 +473,12 @@ bool MetalArgumentBinder::Bind(MTL::RenderCommandEncoder* encoder,
+   }
+   command_processor_.UseRenderEncoderResource(shared_memory_buffer,
+                                               shared_memory_usage);
+-  for (MTL::Texture* texture : resident_textures_) {
+-    command_processor_.UseRenderEncoderResource(texture,
+-                                                MTL::ResourceUsageRead);
++  const uint32_t pixel_textures_start = stage_ranges[kStagePixel].texture_start;
++  for (size_t i = 0; i < resident_textures_.size(); ++i) {
++    command_processor_.UseRenderEncoderResource(
++        resident_textures_[i], MTL::ResourceUsageRead,
++        i < pixel_textures_start ? MTL::RenderStageVertex
++                                 : MTL::RenderStageFragment);
+   }
+   // With no encoder nothing was declared, and the next encoder starts a new
+   // epoch.
+diff --git a/src/xenia/gpu/metal/metal_buffer_hazards.cc b/src/xenia/gpu/metal/metal_buffer_hazards.cc
+index 8a222a1..f74be6d 100644
+--- a/src/xenia/gpu/metal/metal_buffer_hazards.cc
++++ b/src/xenia/gpu/metal/metal_buffer_hazards.cc
+@@ -13,20 +13,19 @@
+ #include <algorithm>
+ 
+ #include "xenia/base/assert.h"
++#include "xenia/base/cvar.h"
++
++DECLARE_bool(metal_stage_dependencies);
+ 
+ namespace xe {
+ namespace gpu {
+ namespace metal {
+ 
+ namespace {
+-// Every stage that may access the buffer, including the object and mesh
+-// stages of the emulated tessellation, and the tile stage of resolves
+-// dispatched inside the guest's render pass.
+ // TODO(xenios-jp): object, mesh and tile stages are named on every encoder; not
+ // checked with the validation layer on a device without mesh shaders.
+ constexpr MTL::RenderStages kRenderStages =
+-    MTL::RenderStageVertex | MTL::RenderStageFragment | MTL::RenderStageObject |
+-    MTL::RenderStageMesh | MTL::RenderStageTile;
++    MetalBufferHazards::Encoder::kAllStages;
+ }  // namespace
+ 
+ void MetalBufferHazards::Encoder::BeginCommon(
+@@ -95,16 +94,24 @@ void MetalBufferHazards::Encoder::Insert(std::vector<Range>& ranges,
+   ranges.erase(first + 1, last);
+ }
+ 
+-void MetalBufferHazards::Encoder::Wait(MTL::Fence* fence) {
+-  if (std::find(waited_fences_.begin(), waited_fences_.end(), fence) !=
+-      waited_fences_.end()) {
+-    return;
++void MetalBufferHazards::Encoder::Wait(MTL::Fence* fence,
++                                       MTL::RenderStages stages) {
++  auto waited = std::find_if(
++      waited_fences_.begin(), waited_fences_.end(),
++      [fence](const WaitedFence& other) { return other.fence == fence; });
++  if (waited != waited_fences_.end()) {
++    if ((waited->stages & stages) == stages) {
++      return;
++    }
++    stages = MTL::RenderStages(stages & ~waited->stages);
++    waited->stages = MTL::RenderStages(waited->stages | stages);
++  } else {
++    waited_fences_.push_back({fence, stages});
+   }
+-  waited_fences_.push_back(fence);
+   if (render_proxy_) {
+-    render_proxy_->waitForFence(fence, kRenderStages);
++    render_proxy_->waitForFence(fence, stages);
+   } else if (render_) {
+-    render_->waitForFence(fence, kRenderStages);
++    render_->waitForFence(fence, stages);
+   } else if (compute_) {
+     compute_->waitForFence(fence);
+   } else {
+@@ -144,8 +151,12 @@ bool MetalBufferHazards::Encoder::HasReadAccess(uint32_t start,
+ }
+ 
+ bool MetalBufferHazards::Encoder::Access(uint32_t start, uint32_t length,
+-                                         bool write, bool coarse_read) {
++                                         bool write, bool coarse_read,
++                                         MTL::RenderStages stages) {
+   assert_not_null(hazards_);
++  if (!::cvars::metal_stage_dependencies || write) {
++    stages = kAllStages;
++  }
+   MetalBufferHazards& hazards = *hazards_;
+   if (!write) {
+     hazards.resolve_writes_.Read(start, length);
+@@ -172,14 +183,14 @@ bool MetalBufferHazards::Encoder::Access(uint32_t start, uint32_t length,
+       if (check_writes) {
+         for (const Record& record : group.writes) {
+           if (record.start < end && start < record.end) {
+-            Wait(record.fence);
++            Wait(record.fence, stages);
+           }
+         }
+       }
+       if (check_reads) {
+         for (const Record& record : group.reads) {
+           if (record.start < end && start < record.end) {
+-            Wait(record.fence);
++            Wait(record.fence, stages);
+           }
+         }
+       }
+@@ -212,8 +223,10 @@ void MetalBufferHazards::Encoder::End() {
+     std::vector<MTL::Fence*> skipped_fences;
+     while (true) {
+       fence = hazards.AcquireFence();
+-      if (std::find(waited_fences_.begin(), waited_fences_.end(), fence) ==
+-          waited_fences_.end()) {
++      if (std::none_of(waited_fences_.begin(), waited_fences_.end(),
++                       [fence](const WaitedFence& waited) {
++                         return waited.fence == fence;
++                       })) {
+         break;
+       }
+       skipped_fences.push_back(fence);
+diff --git a/src/xenia/gpu/metal/metal_buffer_hazards.h b/src/xenia/gpu/metal/metal_buffer_hazards.h
+index 4ec9701..6ae1926 100644
+--- a/src/xenia/gpu/metal/metal_buffer_hazards.h
++++ b/src/xenia/gpu/metal/metal_buffer_hazards.h
+@@ -72,8 +72,16 @@ class MetalBufferHazards {
+     // A coarse read is an upper bound of what a command reads, given when its
+     // owner orders the command within the encoder by a tighter range of its
+     // own: other encoders wait for it as usual, HasReadAccess leaves it out.
++    // In a render encoder only the stages given wait: a range only the pixel
++    // shader reads doesn't hold up the vertex work.
+     bool Access(uint32_t start, uint32_t length, bool write,
+-                bool coarse_read = false);
++                bool coarse_read = false, MTL::RenderStages stages = kAllStages);
++    // Every stage that may access the buffer, including the object and mesh
++    // stages of the emulated tessellation, and the tile stage of resolves
++    // dispatched inside the guest's render pass.
++    static constexpr MTL::RenderStages kAllStages =
++        MTL::RenderStageVertex | MTL::RenderStageFragment |
++        MTL::RenderStageObject | MTL::RenderStageMesh | MTL::RenderStageTile;
+     // Orders a fence publication after the preceding buffer accesses without
+     // recording a fictitious whole-buffer access. Report its actual write with
+     // Access afterwards so unrelated future ranges may proceed independently.
+@@ -91,7 +99,7 @@ class MetalBufferHazards {
+     };
+     void BeginCommon(MetalBufferHazards& hazards,
+                      MTL::CommandBuffer* command_buffer);
+-    void Wait(MTL::Fence* fence);
++    void Wait(MTL::Fence* fence, MTL::RenderStages stages = kAllStages);
+     void Deactivate();
+     static bool Overlaps(const std::vector<Range>& ranges, uint32_t start,
+                          uint32_t end);
+@@ -109,7 +117,11 @@ class MetalBufferHazards {
+     std::vector<Range> reads_;
+     std::vector<Range> coarse_reads_;
+     std::vector<Range> writes_;
+-    std::vector<MTL::Fence*> waited_fences_;
++    struct WaitedFence {
++      MTL::Fence* fence;
++      MTL::RenderStages stages;
++    };
++    std::vector<WaitedFence> waited_fences_;
+   };
+ 
+   MetalBufferHazards(MTL::Device* device, uint32_t buffer_size,
+diff --git a/src/xenia/gpu/metal/metal_command_processor.cc b/src/xenia/gpu/metal/metal_command_processor.cc
+index bb46dcb..e28bbf8 100644
+--- a/src/xenia/gpu/metal/metal_command_processor.cc
++++ b/src/xenia/gpu/metal/metal_command_processor.cc
+@@ -101,6 +101,17 @@ DEFINE_bool(metal_stand_in_skip_depth_stencil_draws, true,
+             "until its pipeline is ready, writing nothing, rather than "
+             "waited for. Draws that wait for another reason still wait.",
+             "Metal");
++DEFINE_bool(
++    metal_untracked_queries, true,
++    "Let render passes that count samples for occlusion queries overlap on the "
++    "GPU. Each query has a slot of its own in the result buffer.",
++    "Metal");
++DEFINE_bool(
++    metal_stage_dependencies, true,
++    "Tell Metal which stage of a render pass reads a texture or a range of the "
++    "guest's memory, so that the vertex work of a pass doesn't wait for the "
++    "pixel work of earlier passes only its pixel shaders depend on.",
++    "Metal");
+ DEFINE_bool(
+     metal_log_frame_gpu_waits, false,
+     "Log, at every swap, the time the CPU spent waiting for the GPU in the "
+@@ -2798,6 +2809,10 @@ void MetalCommandProcessor::PumpQueryResolves() {
+       // occluded.
+       raw_samples = 1;
+     }
++    if (cvars::occlusion_query_log) {
++      XELOGI("ZPD/Metal: query {} counted {}", resolve.report_handle,
++             raw_samples);
++    }
+     zpd_visibility_pool_->Release(resolve.index, resolve.generation);
+     if (resolve.report_handle != kInvalidReportHandle) {
+       // Metal has no in-shader counter path, so only ZPass is ever counted.
+@@ -3412,7 +3427,8 @@ void MetalCommandProcessor::OrderDrawSharedMemoryAccesses(
+   }
+   for (const std::pair<uint32_t, uint32_t>& range : draw_shared_memory_reads_) {
+     render_encoder_shared_memory_hazards_.Access(range.first, range.second,
+-                                                 false, draw_reads_narrowed_);
++                                                 false, draw_reads_narrowed_,
++                                                 MTL::RenderStageVertex);
+   }
+   if (draw_reads_narrowed_) {
+     for (const std::pair<uint32_t, uint32_t>& read : draw_narrowed_reads_) {
+@@ -3443,7 +3459,8 @@ void MetalCommandProcessor::OrderDrawSharedMemoryAccesses(
+         xenos::xe_gpu_vertex_fetch_t vfetch = regs.GetVertexFetch(i * 32 + j);
+         render_encoder_pixel_stage_fetches_ = true;
+         render_encoder_shared_memory_hazards_.Access(
+-            xenos::CpuToGpu(vfetch.address << 2), vfetch.size << 2, false);
++            xenos::CpuToGpu(vfetch.address << 2), vfetch.size << 2, false,
++            false, MTL::RenderStageFragment);
+       }
+     }
+   }
+@@ -3453,7 +3470,7 @@ void MetalCommandProcessor::OrderDrawSharedMemoryAccesses(
+         uint32_t(index_buffer_offset),
+         uint32_t(
+             std::min(index_buffer_size, uint64_t(SharedMemory::kBufferSize))),
+-        false);
++        false, false, MTL::RenderStageVertex);
+   }
+   // Vertex shaders expanding primitives load the guest indices themselves.
+   if (primitive_processing_result.index_buffer_type ==
+@@ -3467,7 +3484,7 @@ void MetalCommandProcessor::OrderDrawSharedMemoryAccesses(
+                      ? sizeof(uint32_t)
+                      : sizeof(uint16_t)),
+             uint64_t(SharedMemory::kBufferSize))),
+-        false);
++        false, false, MTL::RenderStageVertex);
+   }
+   // Ordering the exports within the pass is up to the draw's own checks
+   // (DrawOverlapsPendingWrites, DrawExportsOverlapPassReads), so the result
+@@ -5640,12 +5657,13 @@ void MetalCommandProcessor::ResetRenderEncoderResourceUsage() {
+ }
+ 
+ void MetalCommandProcessor::UseRenderEncoderResource(MTL::Texture* texture,
+-                                                     MTL::ResourceUsage usage) {
++                                                     MTL::ResourceUsage usage,
++                                                     MTL::RenderStages stages) {
+   if (current_render_encoder_ && texture &&
+       !render_encoder_resource_usage_.Contains(texture)) {
+     render_encoder_textures_.push_back(texture);
+   }
+-  UseRenderEncoderResource(static_cast<MTL::Resource*>(texture), usage);
++  UseRenderEncoderResource(static_cast<MTL::Resource*>(texture), usage, stages);
+ }
+ 
+ bool MetalCommandProcessor::RenderEncoderUsesAnyTexture(
+@@ -5674,13 +5692,19 @@ bool MetalCommandProcessor::RenderEncoderUsesAnyTexture(
+ }
+ 
+ void MetalCommandProcessor::UseRenderEncoderResource(MTL::Resource* resource,
+-                                                     MTL::ResourceUsage usage) {
++                                                     MTL::ResourceUsage usage,
++                                                     MTL::RenderStages stages) {
+   if (!current_render_encoder_ || !resource) {
+     return;
+   }
+   // No useHeap: tracking on a tracked heap is heap-granular, so declaring the
+   // heap would make this encoder depend on every write to anything in it.
+-  uint32_t usage_bits = static_cast<uint32_t>(usage);
++  if (!::cvars::metal_stage_dependencies) {
++    stages = kAllRenderStages;
++  }
++  constexpr uint32_t kStagesShift = 8;
++  uint32_t usage_bits = static_cast<uint32_t>(usage) |
++                        (static_cast<uint32_t>(stages) << kStagesShift);
+   bool inserted;
+   uint32_t& declared_usage_bits =
+       render_encoder_resource_usage_.FindOrInsert(resource, inserted);
+@@ -5688,7 +5712,11 @@ void MetalCommandProcessor::UseRenderEncoderResource(MTL::Resource* resource,
+     return;
+   }
+   declared_usage_bits |= usage_bits;
+-  render_enc_.useResource(resource, usage);
++  render_enc_.useResource(
++      resource,
++      MTL::ResourceUsage(declared_usage_bits &
++                         ((UINT32_C(1) << kStagesShift) - 1)),
++      MTL::RenderStages(declared_usage_bits >> kStagesShift));
+ }
+ 
+ void MetalCommandProcessor::SetRenderEncoderBuffer(RenderEncoderStage stage,
+diff --git a/src/xenia/gpu/metal/metal_command_processor.h b/src/xenia/gpu/metal/metal_command_processor.h
+index ffed404..e2da8b7 100644
+--- a/src/xenia/gpu/metal/metal_command_processor.h
++++ b/src/xenia/gpu/metal/metal_command_processor.h
+@@ -366,11 +366,20 @@ class MetalCommandProcessor : public CommandProcessor,
+     msl_bound_pipeline_state_ = nullptr;
+   }
+   void ResetRenderEncoderResourceUsage();
++  // Without stages a resource counts as used by every stage of the pass, and
++  // the pass's vertex work waits for whatever wrote it last. Naming the only
++  // stage that reads it lets the vertex work run beside the pixel work of the
++  // pass before.
++  static constexpr MTL::RenderStages kAllRenderStages =
++      MTL::RenderStageVertex | MTL::RenderStageFragment |
++      MTL::RenderStageTile;
+   void UseRenderEncoderResource(MTL::Resource* resource,
+-                                MTL::ResourceUsage usage);
++                                MTL::ResourceUsage usage,
++                                MTL::RenderStages stages = kAllRenderStages);
+   // Also remembers the texture, for RenderEncoderUsesAnyTexture.
+   void UseRenderEncoderResource(MTL::Texture* texture,
+-                                MTL::ResourceUsage usage);
++                                MTL::ResourceUsage usage,
++                                MTL::RenderStages stages = kAllRenderStages);
+   // Whether the open pass used a view of the same texture as any of these.
+   bool RenderEncoderUsesAnyTexture(
+       std::span<MTL::Texture* const> textures) const;
+diff --git a/src/xenia/gpu/metal/metal_encode_queue.cc b/src/xenia/gpu/metal/metal_encode_queue.cc
+index 935c957..9f368e3 100644
+--- a/src/xenia/gpu/metal/metal_encode_queue.cc
++++ b/src/xenia/gpu/metal/metal_encode_queue.cc
+@@ -240,7 +240,7 @@ void MetalEncodeQueue::Execute(MTL::RenderCommandEncoder* e, const Packet& p) {
+       break;
+     case Op::kUseResource:
+       e->useResource(static_cast<MTL::Resource*>(p.o.object),
+-                     MTL::ResourceUsage(p.o.a));
++                     MTL::ResourceUsage(p.o.a), MTL::RenderStages(p.o.b));
+       break;
+     case Op::kWaitForFence:
+       e->waitForFence(static_cast<MTL::Fence*>(p.o.object),
 diff --git a/src/xenia/gpu/metal/metal_pipeline_archive.cc b/src/xenia/gpu/metal/metal_pipeline_archive.cc
-index 983e55c7f..3764173e5 100644
+index 983e55c..3764173 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_archive.cc
 +++ b/src/xenia/gpu/metal/metal_pipeline_archive.cc
 @@ -502,8 +502,22 @@ void MetalPipelineArchive::Save() {
@@ -28,7 +359,7 @@ index 983e55c7f..3764173e5 100644
                        xe::Clock::QueryHostTickFrequency();
    uintmax_t bytes = 0;
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.cc b/src/xenia/gpu/metal/metal_pipeline_cache.cc
-index bbe9d6ed7..2567867e4 100644
+index bbe9d6e..2567867 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
 +++ b/src/xenia/gpu/metal/metal_pipeline_cache.cc
 @@ -9,6 +9,7 @@
@@ -232,8 +563,57 @@ index bbe9d6ed7..2567867e4 100644
          last_pending_pipeline_key_ = pending_key;
          ++finite_multiply_general_draws_;
          if (ShouldLogRateLimited(finite_multiply_general_last_log_ns_,
+diff --git a/src/xenia/gpu/metal/metal_render_encoder_proxy.h b/src/xenia/gpu/metal/metal_render_encoder_proxy.h
+index de8ca29..a609894 100644
+--- a/src/xenia/gpu/metal/metal_render_encoder_proxy.h
++++ b/src/xenia/gpu/metal/metal_render_encoder_proxy.h
+@@ -95,8 +95,9 @@ class MetalRenderEncoderProxy {
+                                    NS::UInteger offset, NS::UInteger stride) {
+     Object(Op::kTessellationFactorBuffer, buffer, offset, stride);
+   }
+-  void useResource(const MTL::Resource* resource, MTL::ResourceUsage usage) {
+-    Object(Op::kUseResource, resource, usage, 0);
++  void useResource(const MTL::Resource* resource, MTL::ResourceUsage usage,
++                   MTL::RenderStages stages) {
++    Object(Op::kUseResource, resource, usage, stages);
+   }
+   void waitForFence(const MTL::Fence* fence, MTL::RenderStages stages) {
+     Object(Op::kWaitForFence, fence, stages, 0);
+diff --git a/src/xenia/gpu/metal/metal_zpd_visibility_pool.cc b/src/xenia/gpu/metal/metal_zpd_visibility_pool.cc
+index ad71304..b9f01cf 100644
+--- a/src/xenia/gpu/metal/metal_zpd_visibility_pool.cc
++++ b/src/xenia/gpu/metal/metal_zpd_visibility_pool.cc
+@@ -13,6 +13,9 @@
+ 
+ #include "xenia/base/assert.h"
+ #include "xenia/base/logging.h"
++#include "xenia/base/cvar.h"
++
++DECLARE_bool(metal_untracked_queries);
+ 
+ #include "third_party/metal-cpp/Metal/Metal.hpp"
+ 
+@@ -54,8 +57,16 @@ bool MetalZPDVisibilityPool::EnsureInitialized(MTL::Device* device,
+ 
+   size_t buffer_size =
+       static_cast<size_t>(requested_capacity) * sizeof(uint64_t);
+-  visibility_buffer_ =
+-      device->newBuffer(buffer_size, MTL::ResourceStorageModeShared);
++  // Metal tracks the buffer as one resource, so every render pass counting
++  // samples would wait for all of the pass before it. With the accumulating
++  // result type a pass touches only the slots of its own segments, a slot
++  // belongs to one segment, and it is reused and read only once the submission
++  // it was written in has completed, so there is nothing to order.
++  visibility_buffer_ = device->newBuffer(
++      buffer_size, supports_accumulation && ::cvars::metal_untracked_queries
++                       ? MTL::ResourceStorageModeShared |
++                             MTL::ResourceHazardTrackingModeUntracked
++                       : MTL::ResourceStorageModeShared);
+   if (!visibility_buffer_) {
+     XELOGW(
+         "MetalZPDVisibilityPool: Failed to allocate the ZPD visibility buffer "
 diff --git a/src/xenia/gpu/render_target_cache.cc b/src/xenia/gpu/render_target_cache.cc
-index 7ec04a998..b5df3d109 100644
+index 7ec04a9..b5df3d1 100644
 --- a/src/xenia/gpu/render_target_cache.cc
 +++ b/src/xenia/gpu/render_target_cache.cc
 @@ -204,6 +204,16 @@ DEFINE_bool(
@@ -299,3 +679,566 @@ index 7ec04a998..b5df3d109 100644
      } else {
        rt_starts_tiles[i] = 0;
        // The last render target can occupy the EDRAM until the base of the
+diff --git a/src/xenia/gpu/strip_merge.cc b/src/xenia/gpu/strip_merge.cc
+index 5a2dae8..8f11a3f 100644
+--- a/src/xenia/gpu/strip_merge.cc
++++ b/src/xenia/gpu/strip_merge.cc
+@@ -33,6 +33,10 @@ DEFINE_bool(strip_merge, true,
+             "full-height pass sequence when every strip is verified to draw "
+             "the same thing (Metal only, see xenia/gpu/strip_merge.h).",
+             "GPU");
++DEFINE_bool(strip_merge_scissors, true,
++            "Merge strips whose draws have scissor rectangles of their own, "
++            "clipped to each strip (Unreal Engine 3's lights).",
++            "GPU");
+ DEFINE_bool(strip_merge_log, false,
+             "Log every predicated tiling session strip merge sees.", "GPU");
+ 
+@@ -121,6 +125,9 @@ bool IsLinear(const int32_t* values, uint32_t count, int32_t& slope_out) {
+ int32_t WindowOffsetX(uint32_t value) { return int32_t(value << 17) >> 17; }
+ int32_t WindowOffsetY(uint32_t value) { return int32_t(value << 1) >> 17; }
+ 
++int32_t WindowX(uint32_t value) { return int32_t(value & 0x3FFF); }
++int32_t WindowY(uint32_t value) { return int32_t((value >> 16) & 0x3FFF); }
++
+ // The first register of a SET_CONSTANT or LOAD_ALU_CONSTANT constant type.
+ bool ConstantTypeBase(uint32_t type, uint32_t index, uint32_t& base_out) {
+   switch (type) {
+@@ -179,6 +186,7 @@ void StripMerge::Strip::Clear() {
+   draw_own_states.clear();
+   draw_kinds.clear();
+   draw_window_br.clear();
++  draw_frame_windows.clear();
+   draw_window.clear();
+   draw_own_snapshots.clear();
+   own_snapshot_starts.clear();
+@@ -238,6 +246,8 @@ void StripMerge::BeginSession(uint64_t bin_select) {
+   failure_reason_.clear();
+   failure_strip_ = 0;
+   window_br_extended_ = false;
++  draw_frame_window_ = false;
++  windows_ahead_.fill(WindowAhead());
+   merge_planned_ = false;
+   banded_bases_.clear();
+   slot_ = frame_sessions_;
+@@ -256,6 +266,7 @@ void StripMerge::BeginSession(uint64_t bin_select) {
+   }
+   candidate_ = slot.candidate;
+   verified_sessions_ = slot.verified_sessions;
++  windows_seen_ahead_ = slot.windows_seen_ahead;
+   merged_since_learning_ = slot.merged_since_learning;
+   previous_strip_bits_union_ = slot.previous_strip_bits_union;
+   draw_checks_ran_ = candidate_.IsValid();
+@@ -492,6 +503,7 @@ void StripMerge::EndSession() {
+     SessionSlot& slot = slots_[slot_];
+     slot.candidate = candidate_;
+     slot.verified_sessions = verified_sessions_;
++    slot.windows_seen_ahead = windows_seen_ahead_;
+     slot.merged_since_learning = merged_since_learning_;
+     slot.previous_strip_bits_union = previous_strip_bits_union_;
+   }
+@@ -580,7 +592,14 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
+   // Per draw: whether the strips' window offset, and any of their window
+   // registers, differ at it.
+   std::vector<uint8_t> window_differs(draw_count, 0);
+-  uint8_t differs = 0;
++  // Draws with a rectangle of their own, which every strip clips to its rows.
++  struct ClippedDraw {
++    size_t draw;
++    uint32_t tl[kMaxStrips], br[kMaxStrips];
++  };
++  std::vector<ClippedDraw> clipped_draws;
++  std::vector<uint8_t> clipped(draw_count, 0);
++  uint8_t differs = 0, differs_clipped = 0;
+   constexpr uint8_t kOffsetDiffers = 1 << 0, kWindowDiffers = 1 << 1;
+   for (size_t d = 0; d < draw_count; ++d) {
+     bool same = true;
+@@ -590,9 +609,19 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
+     if (same) {
+       // The previous draw saw the same.
+       window_differs[d] = differs;
++      if (differs_clipped) {
++        if (first.draw_kinds[d]) {
++          Fail("the window scissor isn't the strip's rows");
++          return false;
++        }
++        clipped[d] = 1;
++        clipped_draws.push_back(clipped_draws.back());
++        clipped_draws.back().draw = d;
++      }
+       continue;
+     }
+     differs = 0;
++    differs_clipped = 0;
+     uint32_t first_begin = 0, first_end = 0;
+     for (uint32_t k = 0; k < strip_count_; ++k) {
+       const Strip& strip = strips_[k];
+@@ -622,6 +651,50 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
+         }
+       }
+     }
++    if (cvars::strip_merge_scissors && !first.draw_kinds[d]) {
++      ClippedDraw windows;
++      windows.draw = d;
++      uint32_t found = 0;
++      for (uint32_t i = 0; i < first_end - first_begin; ++i) {
++        uint32_t reg = first.own_snapshot_values[first_begin + i].reg;
++        if (reg != XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL &&
++            reg != XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR) {
++          continue;
++        }
++        ++found;
++        for (uint32_t k = 0; k < strip_count_; ++k) {
++          const Strip& strip = strips_[k];
++          (reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL ? windows.tl
++                                                     : windows.br)[k] =
++              strip
++                  .own_snapshot_values[strip.own_snapshot_starts[checked[k]] +
++                                       i]
++                  .value;
++        }
++      }
++      if (found == 2) {
++        // The strip's window itself is checked with the other registers, and
++        // gives the strips' and the frame's rows.
++        const uint32_t rows = uint32_t(WindowY(windows.br[0]));
++        const uint32_t bottom = uint32_t(WindowY(windows.br[strip_count_ - 1]));
++        bool window_differs_here = false, whole = !windows.tl[0];
++        for (uint32_t k = 0; k < strip_count_; ++k) {
++          window_differs_here |= windows.tl[k] != windows.tl[0] ||
++                                 windows.br[k] != windows.br[0];
++          whole &= windows.tl[k] == (k * rows) << 16 &&
++                   WindowX(windows.br[k]) == WindowX(windows.br[0]) &&
++                   (k + 1 == strip_count_ ||
++                    uint32_t(WindowY(windows.br[k])) == (k + 1) * rows);
++        }
++        whole &= (!window_br_first || window_br_first == windows.br[0]) &&
++                 (!frame_rows || frame_rows == bottom);
++        if (window_differs_here && !whole) {
++          differs_clipped = 1;
++          clipped[d] = 1;
++          clipped_draws.push_back(windows);
++        }
++      }
++    }
+     for (uint32_t i = 0; i < first_end - first_begin; ++i) {
+       for (uint32_t k = 0; k < strip_count_; ++k) {
+         const Strip& strip = strips_[k];
+@@ -642,6 +715,11 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
+           }
+         }
+       }
++      if (differs_clipped && (reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL ||
++                              reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR)) {
++        // Checked together once the strips' rows are known.
++        continue;
++      }
+       if (!CheckOwnValues(reg, values, first.draw_kinds[d], band_rows,
+                           window_br_first, frame_rows)) {
+         return false;
+@@ -653,6 +731,42 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
+     Fail("no strip window");
+     return false;
+   }
++  // Every strip has to see its rows of one rectangle, and the merged first
++  // strip has to know the rectangle when it draws: from the later strips' own
++  // packets it goes past, which this checks against what they then see.
++  bool seen_ahead = first.draw_frame_windows.size() == draw_count;
++  for (const ClippedDraw& draw : clipped_draws) {
++    Window window;
++    if (!JoinWindows(draw.tl, draw.br, strip_count_, uint32_t(band_rows),
++                     frame_rows, window)) {
++      Fail("the window scissor isn't the strip's rows");
++      return false;
++    }
++    if (draw_checks_ran_ && !(first.draw_window[draw.draw] & kDrawWindowBanded)) {
++      Fail("a draw off the strip surface with a scissor clipped to the strip");
++      return false;
++    }
++    seen_ahead &= seen_ahead && first.draw_frame_windows[draw.draw] == window;
++  }
++  const Window whole_window = {0, (window_br_first & 0x3FFF) |
++                                      (frame_rows << 16)};
++  for (size_t d = 0; seen_ahead && d < draw_count; ++d) {
++    if (!clipped[d] && !first.draw_kinds[d]) {
++      const Window& ahead = first.draw_frame_windows[d];
++      seen_ahead = (window_differs[d] & kWindowDiffers)
++                       ? ahead == whole_window
++                       : ahead == Window();
++    }
++  }
++  if (draw_checks_ran_) {
++    if (!clipped_draws.empty() && !seen_ahead) {
++      Fail("a scissor of the later strips the first one doesn't know");
++      return false;
++    }
++    if (mode_ == Mode::kLearn) {
++      windows_seen_ahead_ = seen_ahead;
++    }
++  }
+   // Merging draws a draw on the strip surface once into the frame if its
+   // window is the first strip's (IsFrameSpace), else into every band as the
+   // first strip draws it. That's every strip's draw only if the strips'
+@@ -669,7 +783,8 @@ bool StripMerge::DeriveLayout(Layout& layout_out, bool check_resolves) {
+         !(window & kDrawWindowBanded)) {
+       continue;
+     }
+-    bool frame_space = first.draw_window_br[d] == window_br_first;
++    bool frame_space =
++        clipped[d] || first.draw_window_br[d] == window_br_first;
+     if (frame_space != bool(window_differs[d] & kWindowDiffers)) {
+       if (cvars::strip_merge_log) {
+         XELOGI(
+@@ -1052,6 +1167,7 @@ bool StripMerge::DropFirstStripDraws(const std::vector<uint32_t>& draws) {
+   };
+   drop(first.draw_kinds);
+   drop(first.draw_window_br);
++  drop(first.draw_frame_windows);
+   drop(first.draw_window);
+   drop(first.draw_own_snapshots);
+   drop(first.draw_own_states);
+@@ -1360,6 +1476,7 @@ void StripMerge::OnPacketType3(uint32_t header, uint32_t opcode,
+   strip.records.push_back({predicated ? bin_mask : ~uint64_t(0),
+                            HashPayload(payload, header), opcode, executed});
+   if (!executed) {
++    NoteWindowAhead(opcode, bin_mask, payload);
+     return;
+   }
+   // SET_CONSTANT, SET_CONSTANT2 and SET_SHADER_CONSTANTS from the packet,
+@@ -1376,6 +1493,7 @@ void StripMerge::OnPacketType3(uint32_t header, uint32_t opcode,
+   if (!predicated || !(bin_mask & strip.bits)) {
+     // Shared, or executed for the first tile only.
+     if (writes_registers) {
++      DropWindowsAhead(writes.base, writes.count);
+       MarkOwnStale(writes.base, writes.count);
+     }
+     return;
+@@ -1392,6 +1510,7 @@ void StripMerge::OnPacketType3(uint32_t header, uint32_t opcode,
+                               : kStripBitsMask;
+   if (bin_mask & ~(strip.bits | kFirstTileBit) & other_strips) {
+     if (writes_registers) {
++      DropWindowsAhead(writes.base, writes.count);
+       MarkOwnStale(writes.base, writes.count);
+     }
+     return;
+@@ -1416,6 +1535,134 @@ void StripMerge::OnPacketType3(uint32_t header, uint32_t opcode,
+   }
+ }
+ 
++void StripMerge::NoteWindowAhead(uint32_t opcode, uint64_t bin_mask,
++                                 const RingBuffer::ReadRange& payload) {
++  if (!cvars::strip_merge_scissors || strip_index_ || !candidate_.IsValid() ||
++      opcode == xenos::PM4_LOAD_ALU_CONSTANT) {
++    return;
++  }
++  uint64_t strip_bits = bin_mask & candidate_.strip_bits_union;
++  uint32_t strip = 0;
++  for (uint32_t k = 1; k < candidate_.strip_count; ++k) {
++    if (strip_bits && !(strip_bits & ~candidate_.strip_bits[k])) {
++      strip = k;
++    }
++  }
++  RegisterWrites writes;
++  if (!strip || !GetRegisterWrites(opcode, payload, writes)) {
++    return;
++  }
++  auto take = [&](uint32_t reg, uint32_t& value, bool& valid) {
++    if (reg >= writes.base && reg - writes.base < writes.count) {
++      value = writes.value(reg - writes.base);
++      valid = true;
++    }
++  };
++  WindowAhead& window = windows_ahead_[strip];
++  take(XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL, window.tl, window.tl_valid);
++  take(XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR, window.br, window.br_valid);
++}
++
++void StripMerge::DropWindowsAhead(uint32_t base, uint32_t count) {
++  if (strip_index_) {
++    return;
++  }
++  auto writes = [&](uint32_t reg) {
++    return reg >= base && reg - base < count;
++  };
++  if (writes(XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL)) {
++    for (WindowAhead& window : windows_ahead_) {
++      window.tl_valid = false;
++    }
++  }
++  if (writes(XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR)) {
++    for (WindowAhead& window : windows_ahead_) {
++      window.br_valid = false;
++    }
++  }
++}
++
++bool StripMerge::JoinWindows(const uint32_t* tl, const uint32_t* br,
++                             uint32_t count, uint32_t band_rows,
++                             uint32_t frame_rows, Window& window_out) {
++  auto empty = [&](uint32_t k) {
++    return WindowX(br[k]) <= WindowX(tl[k]) || WindowY(br[k]) <= WindowY(tl[k]);
++  };
++  uint32_t first = UINT32_MAX, last = 0;
++  for (uint32_t k = 0; k < count; ++k) {
++    if (tl[k] >> 31) {
++      // Not moved by the window offset.
++      return false;
++    }
++    if (!empty(k)) {
++      first = std::min(first, k);
++      last = k;
++    }
++  }
++  if (first == UINT32_MAX) {
++    return false;
++  }
++  const int32_t top = WindowY(tl[first]), bottom = WindowY(br[last]);
++  for (uint32_t k = 0; k < count; ++k) {
++    const int32_t strip_top = int32_t(k * band_rows);
++    const int32_t strip_bottom =
++        int32_t(k + 1 < count ? (k + 1) * band_rows : frame_rows);
++    const int32_t clipped_top = std::max(top, strip_top);
++    const int32_t clipped_bottom = std::min(bottom, strip_bottom);
++    if (clipped_bottom <= clipped_top) {
++      if (!empty(k)) {
++        return false;
++      }
++      continue;
++    }
++    if (empty(k) || WindowY(tl[k]) != clipped_top ||
++        WindowY(br[k]) != clipped_bottom ||
++        WindowX(tl[k]) != WindowX(tl[first]) ||
++        WindowX(br[k]) != WindowX(br[first])) {
++      return false;
++    }
++  }
++  window_out.tl = (tl[first] & 0x3FFF) | (uint32_t(top) << 16);
++  window_out.br = (br[first] & 0x3FFF) | (uint32_t(bottom) << 16);
++  return true;
++}
++
++bool StripMerge::FindFrameWindow(Window& window_out, bool& differs_out,
++                                 bool& unknown_out) const {
++  differs_out = false;
++  unknown_out = false;
++  uint32_t tl[kMaxStrips], br[kMaxStrips];
++  tl[0] = register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
++  br[0] = register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
++  // The first strip's own values, or shared ones the other strips have too.
++  uint32_t own = 0;
++  for (const OwnLatest& latest : strips_[0].own_shadow) {
++    if (latest.stale) {
++      continue;
++    }
++    own += (latest.reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL &&
++            latest.value == tl[0]) ||
++           (latest.reg == XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR &&
++            latest.value == br[0]);
++  }
++  if (own != 2) {
++    return false;
++  }
++  for (uint32_t k = 1; k < candidate_.strip_count; ++k) {
++    const WindowAhead& window = windows_ahead_[k];
++    if (!window.tl_valid || !window.br_valid) {
++      unknown_out = true;
++      return false;
++    }
++    tl[k] = window.tl;
++    br[k] = window.br;
++    differs_out |= tl[k] != tl[0] || br[k] != br[0];
++  }
++  return differs_out &&
++         JoinWindows(tl, br, candidate_.strip_count, candidate_.band_rows,
++                     candidate_.frame_rows, window_out);
++}
++
+ bool StripMerge::GetRegisterWrites(uint32_t opcode,
+                                    const RingBuffer::ReadRange& payload,
+                                    RegisterWrites& writes_out) const {
+@@ -1597,6 +1844,7 @@ void StripMerge::OnPacketType01(uint32_t header,
+     uint32_t count = ((header >> 16) & 0x3FFF) + 1;
+     count = (header & (uint32_t(1) << 15)) ? 1 : count;
+     MarkOwnStale(base, count);
++    DropWindowsAhead(base, count);
+     NoteFloatWrites(base, count);
+   }
+   strips_[strip_index_].records.push_back(
+@@ -1647,6 +1895,19 @@ bool StripMerge::BeforeDraw() {
+   strip.draw_window_br.push_back(
+       register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]);
+   strip.draw_window.push_back(0);
++  Window frame_window;
++  bool windows_differ = false, windows_unknown = false;
++  draw_frame_window_ = false;
++  if (!strip_index_ && !kind && cvars::strip_merge_scissors &&
++      candidate_.IsValid() &&
++      (mode_ == Mode::kLearn || windows_seen_ahead_)) {
++    draw_frame_window_ =
++        FindFrameWindow(frame_window, windows_differ, windows_unknown);
++  }
++  strip.draw_frame_windows.push_back(
++      draw_frame_window_ ? frame_window
++      : windows_unknown  ? Window{UINT32_MAX, UINT32_MAX}
++                         : Window());
+   if (mode_ == Mode::kMerged) {
+     if (strip_index_) {
+       // The merged first strip drew and resolved this strip's rows.
+@@ -1663,10 +1924,32 @@ bool StripMerge::BeforeDraw() {
+       return true;
+     }
+     // Extended for this draw only: the next packet restores it.
++    uint32_t& window_tl =
++        register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
+     uint32_t& window_br =
+         register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
++    if (windows_unknown) {
++      // The verified sessions knew it.
++      Fail("a scissor of the later strips the first one doesn't know");
++      return true;
++    }
++    if (windows_differ) {
++      if (!draw_frame_window_) {
++        Fail("the window scissor isn't the strip's rows");
++        return true;
++      }
++      // The draw's own rectangle, of which every strip has its rows.
++      restore_window_ = {window_tl, window_br};
++      extended_window_ = frame_window;
++      window_tl = frame_window.tl;
++      window_br = frame_window.br;
++      window_br_extended_ = true;
++      return true;
++    }
+     if (window_br == layout_.window_br_first) {
++      restore_window_ = {window_tl, window_br};
+       window_br = layout_.window_br_frame();
++      extended_window_ = {window_tl, window_br};
+       window_br_extended_ = true;
+     }
+     return true;
+@@ -1676,14 +1959,20 @@ bool StripMerge::BeforeDraw() {
+ }
+ 
+ void StripMerge::RestoreWindowScissor() {
++  draw_frame_window_ = false;
+   if (!window_br_extended_) {
+     return;
+   }
+   window_br_extended_ = false;
++  uint32_t& window_tl =
++      register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
+   uint32_t& window_br =
+       register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
+-  if (window_br == layout_.window_br_frame()) {
+-    window_br = layout_.window_br_first;
++  if (window_tl == extended_window_.tl) {
++    window_tl = restore_window_.tl;
++  }
++  if (window_br == extended_window_.br) {
++    window_br = restore_window_.br;
+   }
+ }
+ 
+@@ -1966,6 +2255,9 @@ bool StripMerge::IsSurfaceBanded() const {
+ }
+ 
+ bool StripMerge::IsFrameSpace() const {
++  if (draw_frame_window_) {
++    return true;
++  }
+   uint32_t window_br =
+       register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
+   return mode_ == Mode::kMerged ? window_br == layout_.window_br_frame()
+diff --git a/src/xenia/gpu/strip_merge.h b/src/xenia/gpu/strip_merge.h
+index a6bad60..4b6da97 100644
+--- a/src/xenia/gpu/strip_merge.h
++++ b/src/xenia/gpu/strip_merge.h
+@@ -10,6 +10,7 @@
+ #ifndef XENIA_GPU_STRIP_MERGE_H_
+ #define XENIA_GPU_STRIP_MERGE_H_
+ 
++#include <array>
+ #include <bitset>
+ #include <cstdint>
+ #include <string>
+@@ -329,6 +330,22 @@ class StripMerge {
+     kRecovered,
+   };
+ 
++  // PA_SC_WINDOW_SCISSOR_TL and BR.
++  struct Window {
++    uint32_t tl = 0;
++    uint32_t br = 0;
++    bool operator==(const Window& other) const {
++      return tl == other.tl && br == other.br;
++    }
++  };
++  // The window scissor a later strip's own packets set, read by the first
++  // strip going past them.
++  struct WindowAhead {
++    uint32_t tl = 0;
++    uint32_t br = 0;
++    bool tl_valid = false;
++    bool br_valid = false;
++  };
+   struct Record {
+     uint64_t mask;
+     uint64_t hash;
+@@ -388,6 +405,8 @@ class StripMerge {
+     // DeriveLayout to check that a draw addresses the frame exactly when the
+     // strips' windows differ at it.
+     std::vector<uint32_t> draw_window_br;
++    // Per draw of the first strip: FindFrameWindow, or an empty one.
++    std::vector<Window> draw_frame_windows;
+     std::vector<uint8_t> draw_window;
+     // Per draw: which of own_snapshot_starts holds the strip-own values the
+     // draw sees (the registers still holding the strip's own latest value).
+@@ -478,6 +497,25 @@ class StripMerge {
+   // HashDrawState of a resolve: the registers it reads.
+   uint64_t HashResolveState() const;
+   void RestoreWindowScissor();
++  // Draws can have a scissor rectangle of their own (Unreal Engine 3's lights,
++  // 41560816), which D3D sets clipped to each strip's rows, empty in the
++  // strips it doesn't reach. The first strip goes past the later strips' own
++  // packets without running them: what they set is noted, so that the merged
++  // first strip can draw with the whole rectangle.
++  void NoteWindowAhead(uint32_t opcode, uint64_t bin_mask,
++                       const RingBuffer::ReadRange& payload);
++  // Something every strip runs set the registers.
++  void DropWindowsAhead(uint32_t base, uint32_t count);
++  // The rectangle whose rows in every strip are the strips' windows. False if
++  // there is none.
++  static bool JoinWindows(const uint32_t* tl, const uint32_t* br,
++                          uint32_t count, uint32_t band_rows,
++                          uint32_t frame_rows, Window& window_out);
++  // First strip: the rectangle of the current draw, if the strips' windows
++  // (as far as known, differs_out) differ and are its rows.
++  // unknown_out: the first strip has its own, a later strip's isn't known.
++  bool FindFrameWindow(Window& window_out, bool& differs_out,
++                       bool& unknown_out) const;
+ 
+   RegisterFile& register_file_;
+   uint32_t edram_tile_count_ = xenos::kEdramTileCount;
+@@ -517,6 +555,13 @@ class StripMerge {
+   // the last drew on the strip surface.
+   std::vector<uint32_t> banded_bases_;
+   bool window_br_extended_ = false;
++  // What the registers were extended to, and what they were.
++  Window extended_window_, restore_window_;
++  // The current draw of the first strip has a frame rectangle.
++  bool draw_frame_window_ = false;
++  std::array<WindowAhead, kMaxStrips> windows_ahead_;
++  // The last learning session knew every draw's window ahead, and right.
++  bool windows_seen_ahead_ = false;
+   // An unmerged session that leaves the carry the next (merged) one starts
+   // its later bands with, if it is verified: seeding_ while every strip so
+   // far has been copied.
+@@ -539,6 +584,7 @@ class StripMerge {
+   struct SessionSlot {
+     Layout candidate;
+     uint32_t verified_sessions = 0;
++    bool windows_seen_ahead = false;
+     uint32_t merged_since_learning = 0;
+     uint64_t previous_strip_bits_union = 0;
+     // Learning sessions in a row that failed or found another layout than

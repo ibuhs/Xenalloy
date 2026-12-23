@@ -102,6 +102,17 @@ DEFINE_bool(metal_stand_in_skip_depth_stencil_draws, true,
             "waited for. Draws that wait for another reason still wait.",
             "Metal");
 DEFINE_bool(
+    metal_untracked_queries, true,
+    "Let render passes that count samples for occlusion queries overlap on the "
+    "GPU. Each query has a slot of its own in the result buffer.",
+    "Metal");
+DEFINE_bool(
+    metal_stage_dependencies, true,
+    "Tell Metal which stage of a render pass reads a texture or a range of the "
+    "guest's memory, so that the vertex work of a pass doesn't wait for the "
+    "pixel work of earlier passes only its pixel shaders depend on.",
+    "Metal");
+DEFINE_bool(
     metal_log_frame_gpu_waits, false,
     "Log, at every swap, the time the CPU spent waiting for the GPU in the "
     "frame by reason, and the command buffers it created by kind.",
@@ -2798,6 +2809,10 @@ void MetalCommandProcessor::PumpQueryResolves() {
       // occluded.
       raw_samples = 1;
     }
+    if (cvars::occlusion_query_log) {
+      XELOGI("ZPD/Metal: query {} counted {}", resolve.report_handle,
+             raw_samples);
+    }
     zpd_visibility_pool_->Release(resolve.index, resolve.generation);
     if (resolve.report_handle != kInvalidReportHandle) {
       // Metal has no in-shader counter path, so only ZPass is ever counted.
@@ -3412,7 +3427,8 @@ void MetalCommandProcessor::OrderDrawSharedMemoryAccesses(
   }
   for (const std::pair<uint32_t, uint32_t>& range : draw_shared_memory_reads_) {
     render_encoder_shared_memory_hazards_.Access(range.first, range.second,
-                                                 false, draw_reads_narrowed_);
+                                                 false, draw_reads_narrowed_,
+                                                 MTL::RenderStageVertex);
   }
   if (draw_reads_narrowed_) {
     for (const std::pair<uint32_t, uint32_t>& read : draw_narrowed_reads_) {
@@ -3443,7 +3459,8 @@ void MetalCommandProcessor::OrderDrawSharedMemoryAccesses(
         xenos::xe_gpu_vertex_fetch_t vfetch = regs.GetVertexFetch(i * 32 + j);
         render_encoder_pixel_stage_fetches_ = true;
         render_encoder_shared_memory_hazards_.Access(
-            xenos::CpuToGpu(vfetch.address << 2), vfetch.size << 2, false);
+            xenos::CpuToGpu(vfetch.address << 2), vfetch.size << 2, false,
+            false, MTL::RenderStageFragment);
       }
     }
   }
@@ -3453,7 +3470,7 @@ void MetalCommandProcessor::OrderDrawSharedMemoryAccesses(
         uint32_t(index_buffer_offset),
         uint32_t(
             std::min(index_buffer_size, uint64_t(SharedMemory::kBufferSize))),
-        false);
+        false, false, MTL::RenderStageVertex);
   }
   // Vertex shaders expanding primitives load the guest indices themselves.
   if (primitive_processing_result.index_buffer_type ==
@@ -3467,7 +3484,7 @@ void MetalCommandProcessor::OrderDrawSharedMemoryAccesses(
                      ? sizeof(uint32_t)
                      : sizeof(uint16_t)),
             uint64_t(SharedMemory::kBufferSize))),
-        false);
+        false, false, MTL::RenderStageVertex);
   }
   // Ordering the exports within the pass is up to the draw's own checks
   // (DrawOverlapsPendingWrites, DrawExportsOverlapPassReads), so the result
@@ -5640,12 +5657,13 @@ void MetalCommandProcessor::ResetRenderEncoderResourceUsage() {
 }
 
 void MetalCommandProcessor::UseRenderEncoderResource(MTL::Texture* texture,
-                                                     MTL::ResourceUsage usage) {
+                                                     MTL::ResourceUsage usage,
+                                                     MTL::RenderStages stages) {
   if (current_render_encoder_ && texture &&
       !render_encoder_resource_usage_.Contains(texture)) {
     render_encoder_textures_.push_back(texture);
   }
-  UseRenderEncoderResource(static_cast<MTL::Resource*>(texture), usage);
+  UseRenderEncoderResource(static_cast<MTL::Resource*>(texture), usage, stages);
 }
 
 bool MetalCommandProcessor::RenderEncoderUsesAnyTexture(
@@ -5674,13 +5692,19 @@ bool MetalCommandProcessor::RenderEncoderUsesAnyTexture(
 }
 
 void MetalCommandProcessor::UseRenderEncoderResource(MTL::Resource* resource,
-                                                     MTL::ResourceUsage usage) {
+                                                     MTL::ResourceUsage usage,
+                                                     MTL::RenderStages stages) {
   if (!current_render_encoder_ || !resource) {
     return;
   }
   // No useHeap: tracking on a tracked heap is heap-granular, so declaring the
   // heap would make this encoder depend on every write to anything in it.
-  uint32_t usage_bits = static_cast<uint32_t>(usage);
+  if (!::cvars::metal_stage_dependencies) {
+    stages = kAllRenderStages;
+  }
+  constexpr uint32_t kStagesShift = 8;
+  uint32_t usage_bits = static_cast<uint32_t>(usage) |
+                        (static_cast<uint32_t>(stages) << kStagesShift);
   bool inserted;
   uint32_t& declared_usage_bits =
       render_encoder_resource_usage_.FindOrInsert(resource, inserted);
@@ -5688,7 +5712,11 @@ void MetalCommandProcessor::UseRenderEncoderResource(MTL::Resource* resource,
     return;
   }
   declared_usage_bits |= usage_bits;
-  render_enc_.useResource(resource, usage);
+  render_enc_.useResource(
+      resource,
+      MTL::ResourceUsage(declared_usage_bits &
+                         ((UINT32_C(1) << kStagesShift) - 1)),
+      MTL::RenderStages(declared_usage_bits >> kStagesShift));
 }
 
 void MetalCommandProcessor::SetRenderEncoderBuffer(RenderEncoderStage stage,
