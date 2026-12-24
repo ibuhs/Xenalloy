@@ -473,6 +473,9 @@ void OnGuestOutputRefreshed() {
   const double frame_ms = std::chrono::duration<double, std::milli>(now - last_frame).count();
   last_frame = now;
   longest_ms = std::max(longest_ms, frame_ms);
+  if (frame_ms >= 1000.0) {
+    REXGPU_INFO("Metal: no new picture for {:.0f} ms", frame_ms);
+  }
   if (frame_ms > 50.0) {
     ++late_frames;
   }
@@ -557,6 +560,7 @@ bool SetRendererOption(const std::string& name, const std::string& text) {
 // This library stays loaded from one game to the next, and each game has its own options, so what
 // the last one set goes back to its default first.
 void ApplyRendererOptions() {
+  ::SetGuestDisplayRate(0);  // what the last title was given
   static std::map<std::string, std::string> defaults;
   for (const auto& [name, value] : defaults) {
     SetRendererOption(name, value);
@@ -1028,6 +1032,17 @@ extern "C" __attribute__((visibility("default"))) void RexMetalSetPictureFrame(d
   }
 }
 #endif
+
+// Runs the title's display at `fps` refreshes a second and shows each picture for that long, so a
+// title that waits for one refresh per picture plays at that rate, evenly; 0 goes back to the
+// console's own rate. Any thread, at any time while a title runs.
+extern "C" __attribute__((visibility("default"))) bool RexMetalSetTitlePace(uint32_t fps) {
+  if (!hosted::metal::MetalDriver::Current()) {
+    return false;
+  }
+  ::SetGuestDisplayRate(fps);
+  return true;
+}
 
 // Stops GPU work and waits for the renderer to be idle, or lets it go on. Main thread only. The
 // app calls it when it stops being active and when it is active again.

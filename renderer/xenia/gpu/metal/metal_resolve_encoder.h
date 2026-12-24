@@ -116,6 +116,8 @@ class MetalResolveEncoder {
   bool Initialize(MTL::Device* device, bool draw_resolution_scaled);
   void Shutdown();
   void InitializeResolveHistory(const std::filesystem::path& directory);
+  // Waits for what InitializeResolveHistory started.
+  void FinishPreparation();
 
   // Read the render targets directly into shared memory (and optional texture
   // cache refresh views) without dumping to the EDRAM buffer. Returns false if

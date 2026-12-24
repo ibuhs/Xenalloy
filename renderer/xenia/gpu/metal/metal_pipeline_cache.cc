@@ -2373,6 +2373,9 @@ void MetalPipelineCache::InitializeShaderStorage(
       AwaitAsyncCompiles();
       malloc_zone_pressure_relief(nullptr, 0);
     }
+    if (auto* targets = command_processor_.render_target_cache()) {
+      targets->FinishResolvePreparation();
+    }
     compile_activity.storage_loading = false;
   }
   XELOGI("Metal pipeline storage: stored pipelines {} in {} ms",

@@ -2710,6 +2710,7 @@ MTL::RenderPipelineState* MetalTransferEncoder::GetOrCreateTransferPipelines(
   }
   desc->setSampleCount(sample_count);
 
+  SlowBuildLog slow_build("a render target transfer");
   MTL::RenderPipelineState* pipeline =
       device_->newRenderPipelineState(desc, &error);
 

@@ -160,7 +160,22 @@ DEFINE_int32(occlusion_query_fake_upper_threshold, 100,
 DEFINE_bool(occlusion_query_log, false,
             "Log occlusion query lifetime and summary stats.", "GPU");
 
-uint32_t GetGuestVblankRateHz() { return cvars::use_50Hz_mode ? 50 : 60; }
+static std::atomic<uint32_t> guest_display_rate_{0};
+
+void SetGuestDisplayRate(uint32_t hz) {
+  guest_display_rate_.store(hz, std::memory_order_relaxed);
+}
+
+uint32_t GetGuestDisplayRate() {
+  return guest_display_rate_.load(std::memory_order_relaxed);
+}
+
+uint32_t GetGuestVblankRateHz() {
+  if (const uint32_t rate = GetGuestDisplayRate()) {
+    return rate;
+  }
+  return cvars::use_50Hz_mode ? 50 : 60;
+}
 
 DEFINE_bool(
     gpu_debug_markers, false,

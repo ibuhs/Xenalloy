@@ -30,6 +30,23 @@ inline int64_t GetSteadyTimeNs() {
       .count();
 }
 
+// Xenalloy: names in the log a build of one of the renderer's own pipelines
+// that held its thread for long.
+class SlowBuildLog {
+ public:
+  explicit SlowBuildLog(const char* name) : name_(name) {}
+  ~SlowBuildLog() {
+    const int64_t ms = (GetSteadyTimeNs() - start_) / 1000000;
+    if (ms >= 100) {
+      XELOGI("Metal: building {} took {} ms", name_, ms);
+    }
+  }
+
+ private:
+  const char* name_;
+  int64_t start_ = GetSteadyTimeNs();
+};
+
 class ScopedAutoreleasePool {
  public:
   ScopedAutoreleasePool() : pool_(NS::AutoreleasePool::alloc()->init()) {}
@@ -70,6 +87,7 @@ inline MTL::ComputePipelineState* CreateComputePipelineFromEmbeddedLibrary(
     MTL::Device* device, const void* metallib_data, size_t metallib_size,
     const char* debug_name, const char* entry_point_name = "entry_xe",
     MTL::FunctionConstantValues* constant_values = nullptr) {
+  SlowBuildLog slow_build(debug_name);
   MTL::Library* lib = CreateLibraryFromEmbeddedMetallib(
       device, metallib_data, metallib_size, debug_name);
   if (!lib) {

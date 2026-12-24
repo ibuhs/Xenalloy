@@ -539,8 +539,15 @@ void CommandProcessor::ThrottlePresentation() {
           graphics_system_ ? graphics_system_->presenter() : nullptr) {
     // 2 ms short of the frame time, so that a frame due on a refresh of the
     // screen isn't held for the next one.
+    // A display rate set for the title is held by its vblanks, not here; the
+    // screen only has to show each picture for as long.
+    const uint32_t guest_rate = GetGuestDisplayRate();
+    const uint32_t shown_rate =
+        guest_rate && framerate_limit ? std::min(guest_rate, framerate_limit)
+        : guest_rate                  ? guest_rate
+                                      : framerate_limit;
     presenter->SetMinimumFrameDuration(
-        framerate_limit ? std::max(1.0 / framerate_limit - 0.002, 0.0) : 0.0);
+        shown_rate ? std::max(1.0 / shown_rate - 0.002, 0.0) : 0.0);
   }
 
   if (framerate_limit == 0) {

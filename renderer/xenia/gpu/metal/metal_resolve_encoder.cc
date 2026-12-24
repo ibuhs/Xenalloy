@@ -514,7 +514,7 @@ struct MetalResolveEncoder::Preparation {
   std::array<Slot, kFromRenderTargetPipelineCount> slots;
   dispatch_queue_t queue = dispatch_queue_create_with_target(
       "xenia.resolve", DISPATCH_QUEUE_SERIAL,
-      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
   std::filesystem::path history;
   std::vector<uint8_t> order;
 
@@ -609,6 +609,20 @@ void MetalResolveEncoder::InitializeResolveHistory(
     if (!from_render_target_pipelines_.contains(index)) {
       prep.Start(device_, index);
     }
+  }
+  // Xenalloy: then the others too. A title needs a few of them for the first
+  // time in the middle of a load, and a compile there waits behind every other
+  // one, for seconds when the compiler is busy.
+  for (size_t index = 0; index < kFromRenderTargetPipelineCount; ++index) {
+    if (!from_render_target_pipelines_.contains(uint32_t(index))) {
+      prep.Start(device_, index);
+    }
+  }
+}
+
+void MetalResolveEncoder::FinishPreparation() {
+  if (preparation_) {
+    dispatch_sync_f(preparation_->queue, nullptr, [](void*) {});
   }
 }
 
@@ -1724,6 +1738,7 @@ MTL::RenderPipelineState* MetalResolveEncoder::GetOrCreateTileResolvePipeline(
     return it->second;
   }
 
+  SlowBuildLog slow_build("a tile resolve");
   MTL::RenderPipelineState* pipeline = nullptr;
   if (GetTileResolveLibrary()) {
     std::string function_name = std::string("xe_tile_resolve_") +

@@ -1,5 +1,65 @@
+diff --git a/src/xenia/gpu/command_processor.cc b/src/xenia/gpu/command_processor.cc
+--- a/src/xenia/gpu/command_processor.cc
++++ b/src/xenia/gpu/command_processor.cc
+@@ -539,8 +539,15 @@ void CommandProcessor::ThrottlePresentation() {
+           graphics_system_ ? graphics_system_->presenter() : nullptr) {
+     // 2 ms short of the frame time, so that a frame due on a refresh of the
+     // screen isn't held for the next one.
++    // A display rate set for the title is held by its vblanks, not here; the
++    // screen only has to show each picture for as long.
++    const uint32_t guest_rate = GetGuestDisplayRate();
++    const uint32_t shown_rate =
++        guest_rate && framerate_limit ? std::min(guest_rate, framerate_limit)
++        : guest_rate                  ? guest_rate
++                                      : framerate_limit;
+     presenter->SetMinimumFrameDuration(
+-        framerate_limit ? std::max(1.0 / framerate_limit - 0.002, 0.0) : 0.0);
++        shown_rate ? std::max(1.0 / shown_rate - 0.002, 0.0) : 0.0);
+   }
+ 
+   if (framerate_limit == 0) {
+diff --git a/src/xenia/gpu/gpu_flags.cc b/src/xenia/gpu/gpu_flags.cc
+--- a/src/xenia/gpu/gpu_flags.cc
++++ b/src/xenia/gpu/gpu_flags.cc
+@@ -160,7 +160,22 @@ DEFINE_int32(occlusion_query_fake_upper_threshold, 100,
+ DEFINE_bool(occlusion_query_log, false,
+             "Log occlusion query lifetime and summary stats.", "GPU");
+ 
+-uint32_t GetGuestVblankRateHz() { return cvars::use_50Hz_mode ? 50 : 60; }
++static std::atomic<uint32_t> guest_display_rate_{0};
++
++void SetGuestDisplayRate(uint32_t hz) {
++  guest_display_rate_.store(hz, std::memory_order_relaxed);
++}
++
++uint32_t GetGuestDisplayRate() {
++  return guest_display_rate_.load(std::memory_order_relaxed);
++}
++
++uint32_t GetGuestVblankRateHz() {
++  if (const uint32_t rate = GetGuestDisplayRate()) {
++    return rate;
++  }
++  return cvars::use_50Hz_mode ? 50 : 60;
++}
+ 
+ DEFINE_bool(
+     gpu_debug_markers, false,
+diff --git a/src/xenia/gpu/gpu_flags.h b/src/xenia/gpu/gpu_flags.h
+--- a/src/xenia/gpu/gpu_flags.h
++++ b/src/xenia/gpu/gpu_flags.h
+@@ -60,6 +60,10 @@ DECLARE_bool(occlusion_query_viz);
+ // Returns the guest vblank rate in Hz (50 for PAL, 60 for NTSC).
+ // Based on use_50Hz_mode cvar.
+ uint32_t GetGuestVblankRateHz();
++// Runs the title's display at another rate (0 = the console's), so that a title
++// that waits for a refresh per picture paces itself to it. Any thread, any time.
++void SetGuestDisplayRate(uint32_t hz);
++uint32_t GetGuestDisplayRate();
+ 
+ DECLARE_int32(anisotropic_override);
+ 
 diff --git a/src/xenia/gpu/metal/metal_argument_binder.cc b/src/xenia/gpu/metal/metal_argument_binder.cc
-index 0dd43c2..1086f96 100644
 --- a/src/xenia/gpu/metal/metal_argument_binder.cc
 +++ b/src/xenia/gpu/metal/metal_argument_binder.cc
 @@ -473,9 +473,12 @@ bool MetalArgumentBinder::Bind(MTL::RenderCommandEncoder* encoder,
@@ -19,7 +79,6 @@ index 0dd43c2..1086f96 100644
    // With no encoder nothing was declared, and the next encoder starts a new
    // epoch.
 diff --git a/src/xenia/gpu/metal/metal_buffer_hazards.cc b/src/xenia/gpu/metal/metal_buffer_hazards.cc
-index 8a222a1..f74be6d 100644
 --- a/src/xenia/gpu/metal/metal_buffer_hazards.cc
 +++ b/src/xenia/gpu/metal/metal_buffer_hazards.cc
 @@ -13,20 +13,19 @@
@@ -124,7 +183,6 @@ index 8a222a1..f74be6d 100644
        }
        skipped_fences.push_back(fence);
 diff --git a/src/xenia/gpu/metal/metal_buffer_hazards.h b/src/xenia/gpu/metal/metal_buffer_hazards.h
-index 4ec9701..6ae1926 100644
 --- a/src/xenia/gpu/metal/metal_buffer_hazards.h
 +++ b/src/xenia/gpu/metal/metal_buffer_hazards.h
 @@ -72,8 +72,16 @@ class MetalBufferHazards {
@@ -168,7 +226,6 @@ index 4ec9701..6ae1926 100644
  
    MetalBufferHazards(MTL::Device* device, uint32_t buffer_size,
 diff --git a/src/xenia/gpu/metal/metal_command_processor.cc b/src/xenia/gpu/metal/metal_command_processor.cc
-index bb46dcb..e28bbf8 100644
 --- a/src/xenia/gpu/metal/metal_command_processor.cc
 +++ b/src/xenia/gpu/metal/metal_command_processor.cc
 @@ -101,6 +101,17 @@ DEFINE_bool(metal_stand_in_skip_depth_stencil_draws, true,
@@ -290,7 +347,6 @@ index bb46dcb..e28bbf8 100644
  
  void MetalCommandProcessor::SetRenderEncoderBuffer(RenderEncoderStage stage,
 diff --git a/src/xenia/gpu/metal/metal_command_processor.h b/src/xenia/gpu/metal/metal_command_processor.h
-index ffed404..e2da8b7 100644
 --- a/src/xenia/gpu/metal/metal_command_processor.h
 +++ b/src/xenia/gpu/metal/metal_command_processor.h
 @@ -366,11 +366,20 @@ class MetalCommandProcessor : public CommandProcessor,
@@ -317,7 +373,6 @@ index ffed404..e2da8b7 100644
    bool RenderEncoderUsesAnyTexture(
        std::span<MTL::Texture* const> textures) const;
 diff --git a/src/xenia/gpu/metal/metal_encode_queue.cc b/src/xenia/gpu/metal/metal_encode_queue.cc
-index 935c957..9f368e3 100644
 --- a/src/xenia/gpu/metal/metal_encode_queue.cc
 +++ b/src/xenia/gpu/metal/metal_encode_queue.cc
 @@ -240,7 +240,7 @@ void MetalEncodeQueue::Execute(MTL::RenderCommandEncoder* e, const Packet& p) {
@@ -330,7 +385,6 @@ index 935c957..9f368e3 100644
      case Op::kWaitForFence:
        e->waitForFence(static_cast<MTL::Fence*>(p.o.object),
 diff --git a/src/xenia/gpu/metal/metal_pipeline_archive.cc b/src/xenia/gpu/metal/metal_pipeline_archive.cc
-index 983e55c..3764173 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_archive.cc
 +++ b/src/xenia/gpu/metal/metal_pipeline_archive.cc
 @@ -502,8 +502,22 @@ void MetalPipelineArchive::Save() {
@@ -359,7 +413,6 @@ index 983e55c..3764173 100644
                        xe::Clock::QueryHostTickFrequency();
    uintmax_t bytes = 0;
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.cc b/src/xenia/gpu/metal/metal_pipeline_cache.cc
-index bbe9d6e..2567867 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
 +++ b/src/xenia/gpu/metal/metal_pipeline_cache.cc
 @@ -9,6 +9,7 @@
@@ -498,7 +551,7 @@ index bbe9d6e..2567867 100644
    compile_activity.storage_empty = stored_descriptions.empty();
    {
      // Every stored pipeline the compile threads will build is queued now. They
-@@ -2279,6 +2351,28 @@ void MetalPipelineCache::InitializeShaderStorage(
+@@ -2279,6 +2351,31 @@ void MetalPipelineCache::InitializeShaderStorage(
      // The caller is waiting on this, so finish rather than leaving the compile
      // threads to race the guest's first draws.
      AwaitAsyncCompiles();
@@ -524,10 +577,13 @@ index bbe9d6e..2567867 100644
 +      AwaitAsyncCompiles();
 +      malloc_zone_pressure_relief(nullptr, 0);
 +    }
++    if (auto* targets = command_processor_.render_target_cache()) {
++      targets->FinishResolvePreparation();
++    }
      compile_activity.storage_loading = false;
    }
    XELOGI("Metal pipeline storage: stored pipelines {} in {} ms",
-@@ -3149,7 +3243,11 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
+@@ -3149,7 +3246,11 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
                                    ? kPipelinePriorityStored
                                    : kPipelinePriorityStoredDepthOnly;
      PipelineCompileStatus proven_status = PipelineCompileStatus::kFailed;
@@ -540,7 +596,7 @@ index bbe9d6e..2567867 100644
      if (proven) {
        if (exact_depth_function) {
          exact_depth_function->release();
-@@ -3177,12 +3275,21 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
+@@ -3177,12 +3278,21 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
            general_request.pipeline_key != request.pipeline_key
                ? FindBuiltPipelineState(general_request.pipeline_key)
                : nullptr;
@@ -564,7 +620,6 @@ index bbe9d6e..2567867 100644
          ++finite_multiply_general_draws_;
          if (ShouldLogRateLimited(finite_multiply_general_last_log_ns_,
 diff --git a/src/xenia/gpu/metal/metal_render_encoder_proxy.h b/src/xenia/gpu/metal/metal_render_encoder_proxy.h
-index de8ca29..a609894 100644
 --- a/src/xenia/gpu/metal/metal_render_encoder_proxy.h
 +++ b/src/xenia/gpu/metal/metal_render_encoder_proxy.h
 @@ -95,8 +95,9 @@ class MetalRenderEncoderProxy {
@@ -579,8 +634,119 @@ index de8ca29..a609894 100644
    }
    void waitForFence(const MTL::Fence* fence, MTL::RenderStages stages) {
      Object(Op::kWaitForFence, fence, stages, 0);
+diff --git a/src/xenia/gpu/metal/metal_render_target_cache.h b/src/xenia/gpu/metal/metal_render_target_cache.h
+--- a/src/xenia/gpu/metal/metal_render_target_cache.h
++++ b/src/xenia/gpu/metal/metal_render_target_cache.h
+@@ -339,6 +339,9 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
+   bool IsGammaFormatHostStorageSeparate() const override;
+ 
+   void ClearCache() override;
++  void FinishResolvePreparation() {
++    resolve_encoder_.FinishPreparation();
++  }
+   void InitializeResolveHistory(const std::filesystem::path& directory) {
+     if (!IsDrawResolutionScaled()) {
+       resolve_encoder_.InitializeResolveHistory(directory);
+diff --git a/src/xenia/gpu/metal/metal_resolve_encoder.cc b/src/xenia/gpu/metal/metal_resolve_encoder.cc
+--- a/src/xenia/gpu/metal/metal_resolve_encoder.cc
++++ b/src/xenia/gpu/metal/metal_resolve_encoder.cc
+@@ -514,7 +514,7 @@ struct MetalResolveEncoder::Preparation {
+   std::array<Slot, kFromRenderTargetPipelineCount> slots;
+   dispatch_queue_t queue = dispatch_queue_create_with_target(
+       "xenia.resolve", DISPATCH_QUEUE_SERIAL,
+-      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+   std::filesystem::path history;
+   std::vector<uint8_t> order;
+ 
+@@ -610,6 +610,20 @@ void MetalResolveEncoder::InitializeResolveHistory(
+       prep.Start(device_, index);
+     }
+   }
++  // Xenalloy: then the others too. A title needs a few of them for the first
++  // time in the middle of a load, and a compile there waits behind every other
++  // one, for seconds when the compiler is busy.
++  for (size_t index = 0; index < kFromRenderTargetPipelineCount; ++index) {
++    if (!from_render_target_pipelines_.contains(uint32_t(index))) {
++      prep.Start(device_, index);
++    }
++  }
++}
++
++void MetalResolveEncoder::FinishPreparation() {
++  if (preparation_) {
++    dispatch_sync_f(preparation_->queue, nullptr, [](void*) {});
++  }
+ }
+ 
+ MetalResolveEncoder::MetalResolveEncoder(
+@@ -1724,6 +1738,7 @@ MTL::RenderPipelineState* MetalResolveEncoder::GetOrCreateTileResolvePipeline(
+     return it->second;
+   }
+ 
++  SlowBuildLog slow_build("a tile resolve");
+   MTL::RenderPipelineState* pipeline = nullptr;
+   if (GetTileResolveLibrary()) {
+     std::string function_name = std::string("xe_tile_resolve_") +
+diff --git a/src/xenia/gpu/metal/metal_resolve_encoder.h b/src/xenia/gpu/metal/metal_resolve_encoder.h
+--- a/src/xenia/gpu/metal/metal_resolve_encoder.h
++++ b/src/xenia/gpu/metal/metal_resolve_encoder.h
+@@ -116,6 +116,8 @@ class MetalResolveEncoder {
+   bool Initialize(MTL::Device* device, bool draw_resolution_scaled);
+   void Shutdown();
+   void InitializeResolveHistory(const std::filesystem::path& directory);
++  // Waits for what InitializeResolveHistory started.
++  void FinishPreparation();
+ 
+   // Read the render targets directly into shared memory (and optional texture
+   // cache refresh views) without dumping to the EDRAM buffer. Returns false if
+diff --git a/src/xenia/gpu/metal/metal_transfer_encoder.cc b/src/xenia/gpu/metal/metal_transfer_encoder.cc
+--- a/src/xenia/gpu/metal/metal_transfer_encoder.cc
++++ b/src/xenia/gpu/metal/metal_transfer_encoder.cc
+@@ -2710,6 +2710,7 @@ MTL::RenderPipelineState* MetalTransferEncoder::GetOrCreateTransferPipelines(
+   }
+   desc->setSampleCount(sample_count);
+ 
++  SlowBuildLog slow_build("a render target transfer");
+   MTL::RenderPipelineState* pipeline =
+       device_->newRenderPipelineState(desc, &error);
+ 
+diff --git a/src/xenia/gpu/metal/metal_util.h b/src/xenia/gpu/metal/metal_util.h
+--- a/src/xenia/gpu/metal/metal_util.h
++++ b/src/xenia/gpu/metal/metal_util.h
+@@ -30,6 +30,23 @@ inline int64_t GetSteadyTimeNs() {
+       .count();
+ }
+ 
++// Xenalloy: names in the log a build of one of the renderer's own pipelines
++// that held its thread for long.
++class SlowBuildLog {
++ public:
++  explicit SlowBuildLog(const char* name) : name_(name) {}
++  ~SlowBuildLog() {
++    const int64_t ms = (GetSteadyTimeNs() - start_) / 1000000;
++    if (ms >= 100) {
++      XELOGI("Metal: building {} took {} ms", name_, ms);
++    }
++  }
++
++ private:
++  const char* name_;
++  int64_t start_ = GetSteadyTimeNs();
++};
++
+ class ScopedAutoreleasePool {
+  public:
+   ScopedAutoreleasePool() : pool_(NS::AutoreleasePool::alloc()->init()) {}
+@@ -70,6 +87,7 @@ inline MTL::ComputePipelineState* CreateComputePipelineFromEmbeddedLibrary(
+     MTL::Device* device, const void* metallib_data, size_t metallib_size,
+     const char* debug_name, const char* entry_point_name = "entry_xe",
+     MTL::FunctionConstantValues* constant_values = nullptr) {
++  SlowBuildLog slow_build(debug_name);
+   MTL::Library* lib = CreateLibraryFromEmbeddedMetallib(
+       device, metallib_data, metallib_size, debug_name);
+   if (!lib) {
 diff --git a/src/xenia/gpu/metal/metal_zpd_visibility_pool.cc b/src/xenia/gpu/metal/metal_zpd_visibility_pool.cc
-index ad71304..b9f01cf 100644
 --- a/src/xenia/gpu/metal/metal_zpd_visibility_pool.cc
 +++ b/src/xenia/gpu/metal/metal_zpd_visibility_pool.cc
 @@ -13,6 +13,9 @@
@@ -613,7 +779,6 @@ index ad71304..b9f01cf 100644
      XELOGW(
          "MetalZPDVisibilityPool: Failed to allocate the ZPD visibility buffer "
 diff --git a/src/xenia/gpu/render_target_cache.cc b/src/xenia/gpu/render_target_cache.cc
-index 7ec04a9..b5df3d1 100644
 --- a/src/xenia/gpu/render_target_cache.cc
 +++ b/src/xenia/gpu/render_target_cache.cc
 @@ -204,6 +204,16 @@ DEFINE_bool(
@@ -680,7 +845,6 @@ index 7ec04a9..b5df3d1 100644
        rt_starts_tiles[i] = 0;
        // The last render target can occupy the EDRAM until the base of the
 diff --git a/src/xenia/gpu/strip_merge.cc b/src/xenia/gpu/strip_merge.cc
-index 5a2dae8..8f11a3f 100644
 --- a/src/xenia/gpu/strip_merge.cc
 +++ b/src/xenia/gpu/strip_merge.cc
 @@ -33,6 +33,10 @@ DEFINE_bool(strip_merge, true,
@@ -1151,7 +1315,6 @@ index 5a2dae8..8f11a3f 100644
        register_file_.values[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
    return mode_ == Mode::kMerged ? window_br == layout_.window_br_frame()
 diff --git a/src/xenia/gpu/strip_merge.h b/src/xenia/gpu/strip_merge.h
-index a6bad60..4b6da97 100644
 --- a/src/xenia/gpu/strip_merge.h
 +++ b/src/xenia/gpu/strip_merge.h
 @@ -10,6 +10,7 @@

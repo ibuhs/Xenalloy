@@ -60,6 +60,10 @@ DECLARE_bool(occlusion_query_viz);
 // Returns the guest vblank rate in Hz (50 for PAL, 60 for NTSC).
 // Based on use_50Hz_mode cvar.
 uint32_t GetGuestVblankRateHz();
+// Runs the title's display at another rate (0 = the console's), so that a title
+// that waits for a refresh per picture paces itself to it. Any thread, any time.
+void SetGuestDisplayRate(uint32_t hz);
+uint32_t GetGuestDisplayRate();
 
 DECLARE_int32(anisotropic_override);
 

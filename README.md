@@ -15,6 +15,8 @@ The changes to the renderer are listed in [changes.patch](changes.patch), agains
 - **Tiled scenes drawn once.** Many games draw the screen in two or three strips and send the whole scene for each. XeniOS can draw such a scene once, but gave up on games whose lights have scissor rectangles of their own, such as Unreal Engine 3's. Xenalloy joins the pieces of those rectangles again. `strip_merge_scissors`, on by default.
 - **Less waiting between render passes.** What a pass reads is tied to the shader stage that reads it, so its vertex work can start before the pass before it has finished. `metal_stage_dependencies`, on by default.
 - **Occlusion queries no longer order the passes.** The buffer they count into needs no order between passes on recent GPUs. `metal_untracked_queries`, on by default.
+- **40 pictures a second.** `RexMetalSetTitlePace(40)` runs the console's display clock at 40 a second and shows each picture for 25 ms on a 120 Hz screen, for games that can go above their 30.
+- **No long pause in a first start.** The programs that copy finished pictures out of the console's video memory are built together with the stored shaders. Before, a game could stand still for seconds while it loaded, waiting for one of them behind other builds.
 - **`edram_ranges_from_scissor`**, off by default, for games that draw the screen in tiles and lose the lower one.
 
 The driver in [driver/](driver) is new: it connects the renderer to ReXGlue, draws the app's overlays, pauses GPU work when an iPhone app leaves the foreground, reports GPU time and shader progress, and builds a game's recorded shaders before it starts. The headers in `driver/shim` stand in for the parts of the emulator the renderer expects.
@@ -43,6 +45,10 @@ One session of each version on an iPhone Duo, 2026-12-22, ten minutes each, with
 
 The two sessions were played freely, so the scenes are not the same, and the 0.1.0 session began by building all shaders (15 seconds), which the other did not need. The phone figures show the direction; the replayed frames above are the like-for-like comparison.
 
+### Grand Theft Auto V at 40 and 60
+
+One session on an iPhone Duo, 2026-12-23, four minutes with loading, cool then warm (level 0 to 1), with Xenalloy. At the 40 setting, the 17 windows of 300 pictures with the GPU at least 75% busy averaged 34.6 FPS (29.8 to 38.9, GPU 85% busy), the 6 lighter ones 38.0. At the 60 setting it ran at 57.3 FPS at first and at 32.6 after 25 seconds. On a Mac, GPU time per picture was about the same as with the older renderer: no gain was shown for this game.
+
 ## Build
 
 Needs a Mac with Apple silicon, Xcode, CMake, Ninja and Python 3, and ReXGlue 0.13.1: its macOS SDK and its source tree, for iOS with the runtime built in `out/ios-arm64`.
@@ -57,7 +63,7 @@ export REXGLUE_SOURCE=/path/to/rexglue-source
 
 ## Use
 
-Put the library next to the other ReXGlue modules (on iOS in the app's `Frameworks`) and start the game with `--gpu.driver=xenalloy`. The name differs from the usual `metal` driver, so an app can carry both and choose at each start. [Xenith](https://github.com/ibuhs/Xenith) does that for X-Men Origins: Wolverine.
+Put the library next to the other ReXGlue modules (on iOS in the app's `Frameworks`) and start the game with `--gpu.driver=xenalloy`. The name differs from the usual `metal` driver, so an app can carry both and choose at each start. [Xenith](https://github.com/ibuhs/Xenith) does that for X-Men Origins: Wolverine and Grand Theft Auto V.
 
 An app that calls the driver's functions (`RexMetalSetPaused`, `RexMetalSetFillDisplay` and the others in [driver/metal_driver.mm](driver/metal_driver.mm)) finds them under the same names in this library.
 
